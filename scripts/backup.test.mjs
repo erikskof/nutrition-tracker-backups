@@ -1,0 +1,293 @@
+import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { basename, join } from "node:path";
+import { PassThrough, Writable } from "node:stream";
+import { rootCertificates } from "node:tls";
+import { test } from "node:test";
+import { backupMessage, postgresImage, runBackup } from "./backup.mjs";
+import { chooseWeeklyBackups } from "./drive-transfer.mjs";
+import { appFunctions, appTables, dataTables, migrationVersions } from "./postgres-backup-capture.mjs";
+
+const settings = "[nutrition-backup]\ntype = drive\nscope = drive.file\nclient_id = sample.apps.googleusercontent.com\n" +
+  "client_secret = mock-oauth-secret\ntoken = " + JSON.stringify({
+    access_token: "mock-access-token", refresh_token: "mock-refresh-token", token_type: "Bearer",
+    expiry: "2020-01-01T00:00:00.000Z",
+  });
+const base64 = (value) => Buffer.from(value).toString("base64");
+const env = {
+  GITHUB_ACTIONS: "true", GITHUB_REF: "refs/heads/main", GITHUB_EVENT_NAME: "workflow_dispatch",
+  GITHUB_SHA: "a".repeat(40), GITHUB_RUN_ID: "42", GITHUB_RUN_ATTEMPT: "1",
+  BACKUP_PRODUCTION_ENABLED: "true", BACKUP_PROJECT_REF: "a".repeat(20),
+  BACKUP_DB_HOST: "aws-1-eu-central-1.pooler.supabase.com", BACKUP_DB_PASSWORD: "mock:db\\secret",
+  BACKUP_DB_CA_B64: base64(rootCertificates[0]), BACKUP_AGE_RECIPIENT: "age1" + "q".repeat(58),
+  BACKUP_DRIVE_FOLDER_ID: "mockFolder42", BACKUP_RCLONE_CONFIG_B64: base64(settings),
+  PGHOST: "unexpected-override", PGPASSWORD: "mock-inherited-secret",
+  RCLONE_CONFIG_NUTRITION_BACKUP_TOKEN: "mock-inherited-token", BACKUP_RETENTION_ENABLED: "true",
+};
+const snapshot = "00000001-00000001-1";
+const plaintextRow = "synthetic owner nutrition row";
+const ciphertext = Buffer.from("sealed synthetic content");
+const receiptSuffix = ".verified.json";
+const inventory = {
+  role: "nutrition_backup", database: "postgres", serverVersion: "17.11", serverVersionNumber: 170011,
+  isReadOnly: true, backendTls: true, defaultsReadOnly: true, readAllData: true, authInstances: "0",
+  roleInventory: [{ name: "nutrition_backup", login: true, bypassRls: true, createRole: false, createDb: false,
+    superuser: false, replication: false }],
+  scope: [...dataTables.filter((name) => !name.startsWith("auth.")), "public.daily_nutrition_totals"],
+  migrationVersions, security: { functions: appFunctions.map((name) => ({ name })) },
+  dependencies: [], counts: Object.fromEntries(dataTables.map((table) => [table, "1"])),
+};
+const schemaToc = [
+  ...appTables.map((name) => "TABLE public " + name + " postgres"),
+  "TABLE supabase_migrations schema_migrations postgres",
+  "VIEW public daily_nutrition_totals postgres", "POLICY public sample", "FK CONSTRAINT public sample",
+  "TRIGGER public sample", "INDEX public sample", "ACL public sample", "DEFAULT ACL public sample",
+  ...appFunctions.map((name) => "FUNCTION public " + name + "() postgres"),
+];
+const toc = (entries) => entries.map((entry, index) => (index + 1) + "; 1 1 " + entry).join("\n");
+const success = (stdout = "") => ({ status: 0, stdout });
+
+function mockTools(mode = "") {
+  const calls = [];
+  const files = new Map();
+  const sql = [];
+  let activeSnapshot = false;
+  let packManifest;
+  let injectedError;
+  let nextId = 0;
+  const inspectCall = (program, args, options) => {
+    calls.push({ program, args });
+    const childValues = [...args, ...Object.values(options.env)];
+    for (const secret of [env.BACKUP_DB_PASSWORD, "mock-oauth-secret", "mock-access-token", "mock-refresh-token",
+      env.PGPASSWORD, env.RCLONE_CONFIG_NUTRITION_BACKUP_TOKEN, env.PGHOST, env.BACKUP_RCLONE_CONFIG_B64]) {
+      assert.ok(!childValues.some((value) => value.includes(secret)), "secret or override passed to child");
+    }
+  };
+
+  function start(program, args, options) {
+    inspectCall(program, args, options);
+    assert.equal(program, "docker");
+    assert.ok(args.includes("psql"));
+    assert.ok(args.includes(postgresImage));
+    assert.ok(args.includes("PGSSLMODE=verify-full"));
+    assert.ok(args.includes("PGPORT=5432"));
+    assert.ok(args.includes("PGUSER=nutrition_backup." + env.BACKUP_PROJECT_REF));
+    const mount = args.find((arg) => arg.startsWith("type=bind,src="));
+    const ctl = mount.slice("type=bind,src=".length, mount.indexOf(",dst="));
+    assert.ok(readFileSync(join(ctl, "pgpass"), "utf8").endsWith(":mock\\:db\\\\secret\n"));
+    assert.ok(!existsSync(join(ctl, "drive.conf")));
+    const session = new EventEmitter();
+    session.stdout = new PassThrough();
+    session.stderr = new PassThrough();
+    session.kill = () => session.stdin.end();
+    session.stdin = new Writable({
+      write(bytes, _, done) {
+        const statement = bytes.toString("utf8");
+        sql.push(statement);
+        if (statement.includes("pg_export_snapshot()")) {
+          activeSnapshot = true;
+          session.stdout.write(snapshot + "\n");
+        }
+        if (statement.includes("'migrationVersions'")) {
+          const result = structuredClone(inventory);
+          if (mode === "scope") result.dependencies.push({ schema: "auth", managed: "auth.sessions" });
+          if (mode === "tls") result.backendTls = false;
+          if (mode === "role") result.roleInventory[0].superuser = true;
+          session.stdout.write(JSON.stringify(result) + "\n");
+        }
+        done();
+      },
+      final(done) {
+        activeSnapshot = false;
+        session.stdout.end();
+        session.stderr.end();
+        session.emit("close", 0);
+        done();
+      },
+    });
+    return session;
+  }
+
+  function run(program, args, options) {
+    try {
+      inspectCall(program, args, options);
+      assert.equal(options.stdio[2], "ignore");
+      const fail = () => ({ status: 1, stdout: settings, stderr: env.BACKUP_DB_PASSWORD });
+      if (program === "docker") {
+        assert.ok(args.includes(postgresImage));
+        const tool = args[args.indexOf("--entrypoint") + 1];
+        if (args.includes("--version")) {
+          assert.ok(args.includes("--network=none"));
+          return success(tool + " (PostgreSQL) 17.12");
+        }
+        if (tool === "pg_dump") {
+          assert.ok(activeSnapshot && args.includes("--snapshot=" + snapshot));
+          if (args.includes("--data-only")) {
+            assert.deepEqual(args.filter((arg) => arg.startsWith("--table=")), dataTables.map((table) => "--table=" + table));
+          }
+          if (mode === "dump") return fail();
+          writeFileSync(options.stdio[1], args.includes("--data-only") ? plaintextRow : "synthetic schema");
+          return success();
+        }
+        assert.equal(tool, "pg_restore");
+        assert.ok(!activeSnapshot && args.includes("--network=none") && !args.includes("--mount"));
+        if (!args.includes("--list")) return success();
+        const raw = readFileSync(options.stdio[0], "utf8");
+        if (raw !== plaintextRow) return success(toc(schemaToc));
+        const tables = mode === "bad-toc" ? dataTables.slice(1) : dataTables;
+        return success(toc(tables.map((table) => "TABLE DATA " + table.replace(".", " ") + " postgres")));
+      }
+      if (program === "tar") {
+        assert.deepEqual(args.slice(4), ["schema.dump", "data.dump", "restore_defaults.sql", "manifest.json"]);
+        packManifest = JSON.parse(readFileSync(join(args[3], "manifest.json"), "utf8"));
+        assert.match(readFileSync(join(args[3], "restore_defaults.sql"), "utf8"),
+          /revoke execute on functions from public;[\s\S]+revoke all on tables from anon, authenticated;/);
+        writeFileSync(args[1], plaintextRow);
+        return success();
+      }
+      if (program === "age") {
+        if (mode === "age") return fail();
+        assert.equal(readFileSync(args.at(-1), "utf8"), plaintextRow);
+        writeFileSync(args[4], ciphertext);
+        return success();
+      }
+      assert.equal(program, "rclone");
+      assert.ok(!existsSync(join(options.cwd, "backup.tar.gz")) && !existsSync(join(options.cwd, "capture")) &&
+        !existsSync(join(options.cwd, "postgres")), "plaintext or DB credentials present during transfer");
+      assert.ok(args.includes(env.BACKUP_DRIVE_FOLDER_ID));
+      assert.ok(["lsjson", "cat", "copyto"].includes(args[0]), "deletion or unexpected Drive operation");
+      if (args[0] === "lsjson") {
+        const listing = [...files.entries()].map(([Name, item]) =>
+          ({ Name, Path: Name, ID: item.id, Size: item.data.length, IsDir: false }));
+        if (mode === "duplicate" && listing.length) listing.push(listing[0]);
+        return success(JSON.stringify(listing));
+      }
+      if (args[0] === "copyto") {
+        if (mode === "upload") return fail();
+        const name = basename(args[1]);
+        const data = readFileSync(args[1]);
+        const isReceipt = name.endsWith(receiptSuffix);
+        if (isReceipt && mode === "receipt-upload") return fail();
+        assert.equal(args[2], "nutrition-backup:" + name);
+        assert.ok(args.includes("--immutable"));
+        assert.ok(!files.has(name));
+        if (!isReceipt) assert.deepEqual(data, ciphertext);
+        files.set(name, { id: "mockObject" + ++nextId, data });
+        return success();
+      }
+      const filename = args[1].slice("nutrition-backup:".length);
+      const entry = files.get(filename);
+      if (filename.endsWith(receiptSuffix)) {
+        return success(mode === "receipt-download" ? "wrong receipt" : entry.data.toString("utf8"));
+      }
+      if (mode === "download") return fail();
+      if (mode === "identity") entry.id = "changedObjectId";
+      const bytes = Buffer.from(entry.data);
+      if (mode === "checksum") bytes[0] ^= 0xff;
+      writeFileSync(options.stdio[1], bytes);
+      return success();
+    } catch (error) {
+      injectedError = error;
+      throw error;
+    }
+  }
+
+  return { run, start, calls, files, sql, manifest: () => packManifest, injectedError: () => injectedError };
+}
+
+async function fixture(t, mode) {
+  const tempRoot = await mkdtemp(join(tmpdir(), "mock-backup-suite-"));
+  const mock = mockTools(mode);
+  t.after(async () => {
+    try {
+      assert.ifError(mock.injectedError());
+      assert.deepEqual(await readdir(tempRoot), []);
+    } finally {
+      await rm(tempRoot, { recursive: true, force: true });
+    }
+  });
+  return { ...mock, execute: (overrides = {}) => runBackup({ ...env, ...overrides }, { ...mock, tempRoot }) };
+}
+
+test("exports one read-only snapshot, validates archives, sends only ciphertext and checks a receipt", async (t) => {
+  const f = await fixture(t);
+  const receipt = await f.execute();
+  assert.match(f.sql[0], /repeatable read read only;\nset local row_security = off/);
+  assert.equal(f.sql.at(-1), "commit;\n");
+  assert.deepEqual(f.manifest().scope.dataTables, dataTables);
+  assert.deepEqual(f.manifest().migrationVersions, migrationVersions);
+  assert.equal(f.manifest().sourceCommit, env.GITHUB_SHA);
+  assert.equal(f.files.size, 2);
+  assert.equal(receipt.id, f.files.get(receipt.archive).id);
+  assert.equal(receipt.bytes, ciphertext.length);
+  assert.match(receipt.sha256, /^[a-f0-9]{64}$/);
+  assert.deepEqual(JSON.parse(f.files.get(receipt.archive + receiptSuffix).data), receipt);
+  assert.ok(!JSON.stringify(receipt).includes(plaintextRow));
+  assert.deepEqual(f.calls.filter(({ program }) => program === "rclone").map(({ args }) => args[0]),
+    ["lsjson", "lsjson", "copyto", "lsjson", "cat", "lsjson", "copyto", "lsjson", "cat", "lsjson", "lsjson"]);
+});
+
+for (const overrides of [
+  { BACKUP_PRODUCTION_ENABLED: "" },
+  { GITHUB_REF: "refs/heads/codex/test" },
+  { GITHUB_EVENT_NAME: "schedule" },
+  { BACKUP_DB_HOST: "localhost" },
+  { BACKUP_DB_PASSWORD: "multi\nline" },
+  { BACKUP_DB_CA_B64: base64("invalid certificate") },
+  { BACKUP_RCLONE_CONFIG_B64: base64(settings.replace("drive.file", "drive")) },
+  { BACKUP_RCLONE_CONFIG_B64: base64(settings + "\nroot_folder_id = otherDriveId") },
+]) {
+  test("rejects unsafe configuration before any tool call: " + Object.keys(overrides)[0], async (t) => {
+    const f = await fixture(t);
+    await assert.rejects(f.execute(overrides), /disabled|Invalid/);
+    assert.deepEqual(f.calls, []);
+  });
+}
+
+for (const [mode, expected] of [
+  ["tls", /TLS/], ["role", /role/], ["dump", /PostgreSQL backup tool failed/], ["scope", /archive validation failed/],
+  ["bad-toc", /archive validation failed/], ["age", /encryption failed/],
+  ["upload", /upload failed/], ["duplicate", /Duplicate/], ["download", /download failed/],
+  ["checksum", /SHA-256/], ["identity", /identity/], ["receipt-upload", /receipt/], ["receipt-download", /receipt/],
+]) {
+  test("fails safely and removes the private workspace: " + mode, async (t) => {
+    const f = await fixture(t, mode);
+    await assert.rejects(f.execute(), (error) => {
+      const message = backupMessage(error);
+      assert.match(message, expected);
+      assert.doesNotMatch(message, /mock-|synthetic owner/);
+      return true;
+    });
+    if (["tls", "role", "dump", "scope"].includes(mode)) assert.equal(f.sql.at(-1), "rollback;\n");
+    if (["tls", "role", "dump", "scope", "bad-toc", "age"].includes(mode)) assert.equal(f.files.size, 0);
+    if (mode !== "receipt-download") assert.ok([...f.files.keys()].every((name) => !name.endsWith(receiptSuffix)));
+  });
+}
+
+function exampleReceipt(timestamp, run) {
+  return { capturedAt: timestamp, id: "ObjectIdExample" + run, version: 1, bytes: 42, sha256: "a".repeat(64),
+    archive: "nutrition-" + timestamp.replace(/[:.]/g, "") + "-" + run + "-1.tar.gz.age" };
+}
+
+test("retention planning keeps the newest verified backup in each of four UTC weeks", () => {
+  const dates = ["2026-12-07", "2026-12-06", "2026-12-04", "2026-11-25", "2026-11-18", "2026-11-11"];
+  const receipts = dates.map((date, index) => exampleReceipt(date + "T01:00:00.000Z", index + 1));
+  assert.deepEqual(chooseWeeklyBackups(receipts.toReversed()), [receipts[0], receipts[1], receipts[3], receipts[4]]);
+  const invalid = { ...receipts[0], id: "differentObjectId" };
+  assert.deepEqual(chooseWeeklyBackups([invalid, ...receipts, null]), [receipts[1], receipts[3], receipts[4], receipts[5]]);
+});
+
+test("workflow limits production secrets to a guarded manual job and offers no automatic pruning", () => {
+  const yml = readFileSync(new URL("../.github/workflows/backup.yml", import.meta.url), "utf8");
+  assert.match(yml, /^on:\r?\n  workflow_dispatch:\r?\n\r?\npermissions:\r?\n  contents: read$/m);
+  assert.match(yml, /if: github\.event_name == 'workflow_dispatch' && github\.ref == 'refs\/heads\/main' && vars\.BACKUP_PRODUCTION_ENABLED == 'true'/);
+  assert.match(yml, /environment: production-backup/);
+  assert.doesNotMatch(yml, /schedule:|delete|purge|trash|upload-artifact|pull_request|BACKUP_RETENTION/);
+  const actions = [...yml.matchAll(/uses: actions\/[\w-]+@([a-f0-9]+) # v\d+[^ \r\n]*/g)];
+  assert.equal(actions.length, 4);
+  assert.ok(actions.every(([, pin]) => pin.length === 40));
+  assert.equal((yml.match(/\$\{\{\s*secrets\./g) ?? []).length, 2);
+});

@@ -1,0 +1,23 @@
+# Database exports, sealed backups and verification receipts
+*.dump
+*.pgdump
+*.backup
+*.sql
+!/scripts/restore-defaults.sql
+*.tar.gz
+*.age
+*.verified.json
+manifest.json
+
+# Credentials and private local configuration
+.env*
+*.conf
+*.pem
+*.key
+*.crt
+*.cer
+.pgpass
+pgpass
+age-identity*
+/backups/
+/recovery/
