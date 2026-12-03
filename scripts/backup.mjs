@@ -16,8 +16,8 @@ function requireCheck(condition, message) {
 
 function readConfig(env) {
   requireCheck(env.GITHUB_ACTIONS === "true" && env.GITHUB_REF === "refs/heads/main" &&
-    env.GITHUB_EVENT_NAME === "workflow_dispatch" && env.BACKUP_PRODUCTION_ENABLED === "true",
-  "Production backup is disabled or this is not an approved main dispatch.");
+    ["schedule", "workflow_dispatch"].includes(env.GITHUB_EVENT_NAME) && env.BACKUP_PRODUCTION_ENABLED === "true",
+  "Production backup is disabled or this is not a supported main workflow run.");
   const { BACKUP_PROJECT_REF: project, BACKUP_DB_HOST: host, BACKUP_DB_PASSWORD: password,
     BACKUP_AGE_RECIPIENT: recipient, BACKUP_DRIVE_FOLDER_ID: folder, GITHUB_SHA: commit,
     GITHUB_RUN_ID: runId, GITHUB_RUN_ATTEMPT: attempt } = env;

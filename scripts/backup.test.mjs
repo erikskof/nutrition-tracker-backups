@@ -212,35 +212,41 @@ async function fixture(t, mode) {
   return { ...mock, execute: (overrides = {}) => runBackup({ ...env, ...overrides }, { ...mock, tempRoot }) };
 }
 
-test("exports one read-only snapshot, validates archives, sends only ciphertext and checks a receipt", async (t) => {
-  const f = await fixture(t);
-  const receipt = await f.execute();
-  assert.match(f.sql[0], /repeatable read read only;\nset local row_security = off/);
-  assert.equal(f.sql.at(-1), "commit;\n");
-  assert.deepEqual(f.manifest().scope.dataTables, dataTables);
-  assert.deepEqual(f.manifest().migrationVersions, migrationVersions);
-  assert.equal(f.manifest().sourceCommit, env.GITHUB_SHA);
-  assert.equal(f.files.size, 2);
-  assert.equal(receipt.id, f.files.get(receipt.archive).id);
-  assert.equal(receipt.bytes, ciphertext.length);
-  assert.match(receipt.sha256, /^[a-f0-9]{64}$/);
-  assert.deepEqual(JSON.parse(f.files.get(receipt.archive + receiptSuffix).data), receipt);
-  assert.ok(!JSON.stringify(receipt).includes(plaintextRow));
-  assert.deepEqual(f.calls.filter(({ program }) => program === "rclone").map(({ args }) => args[0]),
-    ["lsjson", "lsjson", "copyto", "lsjson", "cat", "lsjson", "copyto", "lsjson", "cat", "lsjson", "lsjson"]);
-});
+for (const event of ["schedule", "workflow_dispatch"]) {
+  test(event + " on main exports one snapshot, sends only ciphertext and verifies the receipt", async (t) => {
+    const f = await fixture(t);
+    const receipt = await f.execute({ GITHUB_EVENT_NAME: event });
+    assert.match(f.sql[0], /repeatable read read only;\nset local row_security = off/);
+    assert.equal(f.sql.at(-1), "commit;\n");
+    assert.deepEqual(f.manifest().scope.dataTables, dataTables);
+    assert.deepEqual(f.manifest().migrationVersions, migrationVersions);
+    assert.equal(f.manifest().sourceCommit, env.GITHUB_SHA);
+    assert.equal(f.files.size, 2);
+    assert.equal(receipt.id, f.files.get(receipt.archive).id);
+    assert.equal(receipt.bytes, ciphertext.length);
+    assert.match(receipt.sha256, /^[a-f0-9]{64}$/);
+    assert.deepEqual(JSON.parse(f.files.get(receipt.archive + receiptSuffix).data), receipt);
+    assert.ok(!JSON.stringify(receipt).includes(plaintextRow));
+    assert.deepEqual(f.calls.filter(({ program }) => program === "rclone").map(({ args }) => args[0]),
+      ["lsjson", "lsjson", "copyto", "lsjson", "cat", "lsjson", "copyto", "lsjson", "cat", "lsjson", "lsjson"]);
+  });
+}
 
-for (const overrides of [
-  { BACKUP_PRODUCTION_ENABLED: "" },
-  { GITHUB_REF: "refs/heads/codex/test" },
-  { GITHUB_EVENT_NAME: "schedule" },
-  { BACKUP_DB_HOST: "localhost" },
-  { BACKUP_DB_PASSWORD: "multi\nline" },
-  { BACKUP_DB_CA_B64: base64("invalid certificate") },
-  { BACKUP_RCLONE_CONFIG_B64: base64(settings.replace("drive.file", "drive")) },
-  { BACKUP_RCLONE_CONFIG_B64: base64(settings + "\nroot_folder_id = otherDriveId") },
+for (const [scenario, overrides] of [
+  ["manual activation unset", { BACKUP_PRODUCTION_ENABLED: "" }],
+  ["manual run from another branch", { GITHUB_REF: "refs/heads/codex/test" }],
+  ["scheduled run from another branch", { GITHUB_EVENT_NAME: "schedule", GITHUB_REF: "refs/heads/codex/test" }],
+  ["scheduled activation off", { GITHUB_EVENT_NAME: "schedule", BACKUP_PRODUCTION_ENABLED: "false" }],
+  ["tag named main", { GITHUB_REF: "refs/tags/main" }],
+  ["push event", { GITHUB_EVENT_NAME: "push" }],
+  ["pull request event", { GITHUB_EVENT_NAME: "pull_request" }],
+  ["unexpected database host", { BACKUP_DB_HOST: "localhost" }],
+  ["multiline password", { BACKUP_DB_PASSWORD: "multi\nline" }],
+  ["invalid CA", { BACKUP_DB_CA_B64: base64("invalid certificate") }],
+  ["unrestricted Drive scope", { BACKUP_RCLONE_CONFIG_B64: base64(settings.replace("drive.file", "drive")) }],
+  ["Drive folder override", { BACKUP_RCLONE_CONFIG_B64: base64(settings + "\nroot_folder_id = otherDriveId") }],
 ]) {
-  test("rejects unsafe configuration before any tool call: " + Object.keys(overrides)[0], async (t) => {
+  test("rejects unsafe configuration before any tool call: " + scenario, async (t) => {
     const f = await fixture(t);
     await assert.rejects(f.execute(overrides), /disabled|Invalid/);
     assert.deepEqual(f.calls, []);
@@ -280,12 +286,13 @@ test("retention planning keeps the newest verified backup in each of four UTC we
   assert.deepEqual(chooseWeeklyBackups([invalid, ...receipts, null]), [receipts[1], receipts[3], receipts[4], receipts[5]]);
 });
 
-test("workflow limits production secrets to a guarded manual job and offers no automatic pruning", () => {
+test("workflow allows only Sunday scheduling and manual runs on main without automatic pruning", () => {
   const yml = readFileSync(new URL("../.github/workflows/backup.yml", import.meta.url), "utf8");
-  assert.match(yml, /^on:\r?\n  workflow_dispatch:\r?\n\r?\npermissions:\r?\n  contents: read$/m);
-  assert.match(yml, /if: github\.event_name == 'workflow_dispatch' && github\.ref == 'refs\/heads\/main' && vars\.BACKUP_PRODUCTION_ENABLED == 'true'/);
+  assert.match(yml, /^on:\r?\n  schedule:\r?\n    - cron: '23 3 \* \* 0'\r?\n  workflow_dispatch:\r?\n\r?\npermissions:\r?\n  contents: read$/m);
+  assert.match(yml, /if: \(github\.event_name == 'schedule' \|\| github\.event_name == 'workflow_dispatch'\) && github\.ref == 'refs\/heads\/main' && vars\.BACKUP_PRODUCTION_ENABLED == 'true'/);
+  assert.match(yml, /^concurrency:\r?\n  group: nutrition-tracker-production-backup\r?\n  cancel-in-progress: false$/m);
   assert.match(yml, /environment: production-backup/);
-  assert.doesNotMatch(yml, /schedule:|delete|purge|trash|upload-artifact|pull_request|BACKUP_RETENTION/);
+  assert.doesNotMatch(yml, /delete|purge|trash|upload-artifact|pull_request|BACKUP_RETENTION/);
   const actions = [...yml.matchAll(/uses: actions\/[\w-]+@([a-f0-9]+) # v\d+[^ \r\n]*/g)];
   assert.equal(actions.length, 4);
   assert.ok(actions.every(([, pin]) => pin.length === 40));
