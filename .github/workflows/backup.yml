@@ -25,7 +25,7 @@ jobs:
         with:
           node-version: '24.22.0'
           package-manager-cache: false
-      - run: node --test scripts/backup.test.mjs
+      - run: node --test scripts/backup.test.mjs scripts/drive-retention.test.mjs
 
   backup:
     needs: checks

@@ -13,7 +13,7 @@ In personal GitHub notification settings, open **System → Actions**, choose **
 Run from the repository root with Node.js 24. No npm install, Docker, credentials, or network access is needed for these tests.
 
 ```powershell
-node --test scripts/backup.test.mjs
+node --test scripts/backup.test.mjs scripts/drive-retention.test.mjs
 ```
 
 ## Initial production setup
@@ -65,4 +65,17 @@ The archive contains all seven application tables, the Auth `users` and `identit
 
 The workflow fails if capture, encryption, upload, download, digest comparison, or receipt verification fails. It emits fixed status text and does not publish GitHub artifacts. After an interrupted upload or receipt failure, an unverified object may remain. Keep prior backups. Inspect the specific new object privately and rerun when the cause is understood. Treat any receipt from a failed run as unverified until independently checked.
 
-Automatic retention remains disabled. The offline retention planner selects the latest reverified backup in each of the four most recent successful UTC weeks, with Monday as the week boundary. Before enabling automatic removal, review and test an ID-based Trash operation separately. Require a successful new upload and receipt, freshly rehash the retained ciphertext, and recheck exact object IDs and folder membership. If fewer than four verified weekly recovery points remain or anything is ambiguous, keep all objects.
+### Review retention with a dry run
+
+The local retention command lists the configured Drive folder and downloads matching receipts and encrypted archives by file ID. It verifies the receipt metadata, the ciphertext size and SHA-256, and that the listing stayed stable. It keeps the four newest verified pairs by capture time, including multiple backups from the same week. It skips unrelated, incomplete, malformed, or checksum-mismatched objects. Duplicate names or reused IDs involving any recognized pair suppress all deletion proposals. A Drive error or listing change stops the run before publishing a report. [rclone's ID-based file copy](https://rclone.org/drive/#copyid)
+
+After authorizing **read-only Drive access**, run from this repository root in PowerShell with Node 24, the installed rclone version from the backup workflow, and the same dedicated `[nutrition-backup]` config and production folder ID used for backups. Supply local paths outside any Git checkout on a private disk. The report's parent directory must exist and the report file must be new.
+
+```powershell
+$env:BACKUP_DRIVE_FOLDER_ID = '<production-folder-ID>'
+$env:BACKUP_RCLONE_CONFIG_FILE = '<absolute private path to the dedicated rclone config>'
+$env:BACKUP_RETENTION_REPORT_FILE = '<absolute private path to a new retention-report.json>'
+node scripts/drive-retention.mjs
+```
+
+Dry-run is the only mode. It uses no database connection and leaves the source rclone config untouched. The terminal prints aggregate counts. Review the report privately and check that `keep` contains the four newest complete pairs and that each proposal identifies both the exact archive ID and exact receipt ID. With four or fewer verified pairs, expect zero proposals. The report includes Drive metadata, so keep it out of Git and public workflow logs. Re-run the review and confirm folder membership and current IDs before separately authorizing and implementing any ID-based removal. Weekly backups never run retention automatically.
