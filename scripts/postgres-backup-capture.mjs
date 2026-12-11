@@ -8,6 +8,14 @@ export const appTables = ["user_settings", "nutrition_targets", "foods", "food_s
 const migrationTable = "supabase_migrations.schema_migrations";
 export const dataTables = [...appTables.map((table) => `public.${table}`), "auth.users", "auth.identities", migrationTable];
 export const migrationVersions = ["20261113140529", "20261113140537", "20261120110525", "20261120111815", "20261123090000"];
+export const m10MigrationVersions = [...migrationVersions, "20261210120000"];
+
+export function backupSchemaVersion(versions) {
+  const history = JSON.stringify(versions);
+  if (history === JSON.stringify(migrationVersions)) return "M9";
+  if (history === JSON.stringify(m10MigrationVersions)) return "M10";
+  return null;
+}
 export const appFunctions = ["log_entries_require_source", "save_food", "save_recipe", "set_updated_at"];
 const schemaScopes = ["public", "supabase_migrations"];
 const snapshotPattern = /^[0-9A-F]{8}-[0-9A-F]{8}-[0-9]+$/i;
@@ -236,7 +244,7 @@ export async function capturePostgresBackup({ tools, directory, sourceCommit, re
       result.role === "nutrition_backup" && result.database === "postgres", "Unexpected server version, database, or snapshot role.");
     const scope = [...dataTables.filter((name) => !name.startsWith("auth.")), "public.daily_nutrition_totals"].sort();
     assertCapture(JSON.stringify([...result.scope].sort()) === JSON.stringify(scope), "Unexpected application or history relations.");
-    assertCapture(JSON.stringify(result.migrationVersions) === JSON.stringify(migrationVersions), "Unexpected migration history.");
+    assertCapture(backupSchemaVersion(result.migrationVersions), "Unexpected migration history.");
     assertCapture(JSON.stringify(result.security.functions.map(({ name }) => name)) === JSON.stringify(appFunctions), "Unexpected application routines.");
     const unexpected = result.dependencies.filter(({ direction, schema, managed }) =>
       direction !== "references" || schema !== "auth" || !["auth.users", "auth.users.id", "auth.users_pkey", "auth.uid()"].includes(managed));
