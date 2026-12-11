@@ -9,7 +9,7 @@ import { rootCertificates } from "node:tls";
 import { test } from "node:test";
 import { backupMessage, postgresImage, runBackup } from "./backup.mjs";
 import { chooseWeeklyBackups } from "./drive-transfer.mjs";
-import { appFunctions, appTables, dataTables, migrationVersions } from "./postgres-backup-capture.mjs";
+import { appFunctions, appTables, dataTables, migrationVersions, m10MigrationVersions } from "./postgres-backup-capture.mjs";
 
 const settings = "[nutrition-backup]\ntype = drive\nscope = drive.file\nclient_id = sample.apps.googleusercontent.com\n" +
   "client_secret = mock-oauth-secret\ntoken = " + JSON.stringify({
@@ -93,6 +93,8 @@ function mockTools(mode = "") {
         }
         if (statement.includes("'migrationVersions'")) {
           const result = structuredClone(inventory);
+          if (mode === "m10") result.migrationVersions = m10MigrationVersions;
+          if (mode === "unknown-history") result.migrationVersions = [...m10MigrationVersions, "20261211000000"];
           if (mode === "scope") result.dependencies.push({ schema: "auth", managed: "auth.sessions" });
           if (mode === "tls") result.backendTls = false;
           if (mode === "role") result.roleInventory[0].superuser = true;
@@ -231,6 +233,22 @@ for (const event of ["schedule", "workflow_dispatch"]) {
       ["lsjson", "lsjson", "copyto", "lsjson", "cat", "lsjson", "copyto", "lsjson", "cat", "lsjson", "lsjson"]);
   });
 }
+
+test("captures the exact M10 migration history with the same archive format", async (t) => {
+  const f = await fixture(t, "m10");
+  await f.execute();
+  assert.equal(f.manifest().formatVersion, 1);
+  assert.deepEqual(f.manifest().migrationVersions, m10MigrationVersions);
+  assert.deepEqual(f.manifest().scope.dataTables, dataTables);
+});
+
+test("rejects unknown history before either dump or transfer", async (t) => {
+  const f = await fixture(t, "unknown-history");
+  await assert.rejects(f.execute(), /archive validation failed/);
+  assert.equal(f.sql.at(-1), "rollback;\n");
+  assert.ok(f.calls.every(({ program, args }) => program === "docker" &&
+    (!args.includes("pg_dump") || args.includes("--version"))));
+});
 
 for (const [scenario, overrides] of [
   ["manual activation unset", { BACKUP_PRODUCTION_ENABLED: "" }],
