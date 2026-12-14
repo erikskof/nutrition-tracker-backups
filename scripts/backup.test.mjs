@@ -9,7 +9,7 @@ import { rootCertificates } from "node:tls";
 import { test } from "node:test";
 import { backupMessage, postgresImage, runBackup } from "./backup.mjs";
 import { chooseWeeklyBackups } from "./drive-transfer.mjs";
-import { appFunctions, appTables, dataTables, migrationVersions, m10MigrationVersions } from "./postgres-backup-capture.mjs";
+import { appFunctions, appTables, dataTables, migrationVersions, m10MigrationVersions, m11MigrationVersions, archiveFunctions } from "./postgres-backup-capture.mjs";
 
 const settings = "[nutrition-backup]\ntype = drive\nscope = drive.file\nclient_id = sample.apps.googleusercontent.com\n" +
   "client_secret = mock-oauth-secret\ntoken = " + JSON.stringify({
@@ -94,6 +94,10 @@ function mockTools(mode = "") {
         if (statement.includes("'migrationVersions'")) {
           const result = structuredClone(inventory);
           if (mode === "m10") result.migrationVersions = m10MigrationVersions;
+          if (mode === "m11") {
+            result.migrationVersions = m11MigrationVersions;
+            result.security.functions = archiveFunctions(m11MigrationVersions).map((name) => ({ name }));
+          }
           if (mode === "unknown-history") result.migrationVersions = [...m10MigrationVersions, "20261211000000"];
           if (mode === "scope") result.dependencies.push({ schema: "auth", managed: "auth.sessions" });
           if (mode === "tls") result.backendTls = false;
@@ -130,6 +134,7 @@ function mockTools(mode = "") {
           if (args.includes("--data-only")) {
             assert.deepEqual(args.filter((arg) => arg.startsWith("--table=")), dataTables.map((table) => "--table=" + table));
           }
+          if (args.includes("--schema-only")) assert.equal(args.includes("--schema=off_runtime"), mode === "m11");
           if (mode === "dump") return fail();
           writeFileSync(options.stdio[1], args.includes("--data-only") ? plaintextRow : "synthetic schema");
           return success();
@@ -138,7 +143,8 @@ function mockTools(mode = "") {
         assert.ok(!activeSnapshot && args.includes("--network=none") && !args.includes("--mount"));
         if (!args.includes("--list")) return success();
         const raw = readFileSync(options.stdio[0], "utf8");
-        if (raw !== plaintextRow) return success(toc(schemaToc));
+        if (raw !== plaintextRow) return success(toc(mode === "m11"
+          ? [...schemaToc, "TABLE off_runtime request_budget postgres", "FUNCTION public reserve_off_request(text) postgres"] : schemaToc));
         const tables = mode === "bad-toc" ? dataTables.slice(1) : dataTables;
         return success(toc(tables.map((table) => "TABLE DATA " + table.replace(".", " ") + " postgres")));
       }
@@ -239,6 +245,16 @@ test("captures the exact M10 migration history with the same archive format", as
   await f.execute();
   assert.equal(f.manifest().formatVersion, 1);
   assert.deepEqual(f.manifest().migrationVersions, m10MigrationVersions);
+  assert.deepEqual(f.manifest().scope.dataTables, dataTables);
+});
+
+
+test("captures M11 provenance while omitting volatile request budget rows", async (t) => {
+  const f = await fixture(t, "m11");
+  await f.execute();
+  assert.equal(f.manifest().formatVersion, 1);
+  assert.deepEqual(f.manifest().migrationVersions, m11MigrationVersions);
+  assert.deepEqual(f.manifest().scope.schemaSchemas, ["public", "supabase_migrations", "off_runtime"]);
   assert.deepEqual(f.manifest().scope.dataTables, dataTables);
 });
 

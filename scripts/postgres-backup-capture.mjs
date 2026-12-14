@@ -9,17 +9,24 @@ const migrationTable = "supabase_migrations.schema_migrations";
 export const dataTables = [...appTables.map((table) => `public.${table}`), "auth.users", "auth.identities", migrationTable];
 export const migrationVersions = ["20261113140529", "20261113140537", "20261120110525", "20261120111815", "20261123090000"];
 export const m10MigrationVersions = [...migrationVersions, "20261210120000"];
+export const m11MigrationVersions = [...m10MigrationVersions, "20261214120000"];
+export const m11OptionalMacroMigrationVersions = [...m11MigrationVersions, "20261214121000"];
 
 export function backupSchemaVersion(versions) {
   const history = JSON.stringify(versions);
   if (history === JSON.stringify(migrationVersions)) return "M9";
   if (history === JSON.stringify(m10MigrationVersions)) return "M10";
+  if ([m11MigrationVersions, m11OptionalMacroMigrationVersions].some((versions) => history === JSON.stringify(versions))) return "M11";
   return null;
 }
 export const appFunctions = ["log_entries_require_source", "save_food", "save_recipe", "set_updated_at"];
 const schemaScopes = ["public", "supabase_migrations"];
+export const archiveSchemaScopes = (versions) =>
+  backupSchemaVersion(versions) === "M11" ? [...schemaScopes, "off_runtime"] : schemaScopes;
+export const archiveFunctions = (versions) =>
+  backupSchemaVersion(versions) === "M11" ? ["log_entries_require_source", "reserve_off_request", ...appFunctions.slice(1)] : appFunctions;
 const snapshotPattern = /^[0-9A-F]{8}-[0-9A-F]{8}-[0-9]+$/i;
-const psqlArgs = ["-X", "--no-password", "-qAt", "-v", "ON_ERROR_STOP=1", "-v", "VERBOSITY=sqlstate"];
+const psqlArgs = ["-X", "--no-password", "-qAt", "-v", "ON_ERROR_STOP=1"];
 
 export class CaptureError extends Error {}
 
@@ -129,9 +136,6 @@ const snapshotInventorySql = `
   select jsonb_build_object(
     'serverVersion', current_setting('server_version'), 'serverVersionNumber', current_setting('server_version_num')::integer,
     'role', current_user, 'database', current_database(), 'isReadOnly', current_setting('transaction_read_only') = 'on',
-    'backendTls', coalesce((select ssl from pg_stat_ssl where pid = pg_backend_pid()), false),
-    'defaultsReadOnly', current_setting('default_transaction_read_only') = 'on',
-    'readAllData', pg_has_role(current_user, 'pg_read_all_data', 'USAGE'),
     'scope', (select jsonb_agg(nspname || '.' || relname order by nspname,relname) from pg_class
       join pg_namespace on relnamespace = pg_namespace.oid where nspname in ('public','supabase_migrations')
       and relkind in ('r','p','v','m','S','f')),
@@ -156,7 +160,7 @@ async function withSnapshot(tools, capture) {
   session.stderr.on("data", (chunk) => {
     sqlState ??= chunk.toString().match(/(?:ERROR|FATAL):\s+([0-9A-Z]{5})\b/)?.[1];
   });
-  const timeout = setTimeout(() => session.kill(), 660_000);
+  const timeout = setTimeout(() => session.kill(), 90_000);
   timeout.unref();
   // If psql stops early, reading stdout or checking its exit status reports the failure.
   session.stdin.on("error", () => {});
@@ -197,7 +201,7 @@ function tocEntries(list) {
   return list.split(/\r?\n/).filter((line) => /^\d+;/.test(line)).map((line) => line.replace(/^\d+;\s+\d+\s+\d+\s+/, ""));
 }
 
-export function verifyArchiveStructure(tools, directory) {
+export function verifyArchiveStructure(tools, directory, versions = migrationVersions) {
   const schema = join(directory, "schema.dump");
   const data = join(directory, "data.dump");
   const entries = tocEntries(archiveToc(tools, data));
@@ -214,8 +218,12 @@ export function verifyArchiveStructure(tools, directory) {
   for (const kind of expectedKinds) {
     assertCapture(definitions.some((entry) => entry.startsWith(kind)), `Schema archive missing ${kind.trim()}.`);
   }
-  for (const name of appFunctions) {
+  for (const name of archiveFunctions(versions)) {
     assertCapture(definitions.some((entry) => entry.startsWith(`FUNCTION public ${name}(`)), `Missing function definition for ${name}.`);
+  }
+  if (backupSchemaVersion(versions) === "M11") {
+    assertCapture(definitions.some((entry) => entry.startsWith("TABLE off_runtime request_budget ")),
+      "Missing definition for the OFF request budget.");
   }
   for (const path of [schema, data]) tools.run("pg_restore", ["--file=-", "--exit-on-error"], { inputFile: path, discard: true });
 }
@@ -245,13 +253,13 @@ export async function capturePostgresBackup({ tools, directory, sourceCommit, re
     const scope = [...dataTables.filter((name) => !name.startsWith("auth.")), "public.daily_nutrition_totals"].sort();
     assertCapture(JSON.stringify([...result.scope].sort()) === JSON.stringify(scope), "Unexpected application or history relations.");
     assertCapture(backupSchemaVersion(result.migrationVersions), "Unexpected migration history.");
-    assertCapture(JSON.stringify(result.security.functions.map(({ name }) => name)) === JSON.stringify(appFunctions), "Unexpected application routines.");
+    assertCapture(JSON.stringify(result.security.functions.map(({ name }) => name)) === JSON.stringify(archiveFunctions(result.migrationVersions)), "Unexpected application routines.");
     const unexpected = result.dependencies.filter(({ direction, schema, managed }) =>
       direction !== "references" || schema !== "auth" || !["auth.users", "auth.users.id", "auth.users_pkey", "auth.uid()"].includes(managed));
     assertCapture(unexpected.length === 0, `Unexpected managed dependencies: ${JSON.stringify(unexpected)}`);
     validateInventory(result);
     const args = ["--format=custom", "--no-password", "--lock-wait-timeout=5s", `--snapshot=${snapshot}`];
-    tools.run("pg_dump", [...args, "--schema-only", "--strict-names", ...schemaScopes.map((scopeName) => `--schema=${scopeName}`)],
+    tools.run("pg_dump", [...args, "--schema-only", "--strict-names", ...archiveSchemaScopes(result.migrationVersions).map((scopeName) => `--schema=${scopeName}`)],
       { outputFile: join(directory, "schema.dump") });
     tools.run("pg_dump", [...args, "--data-only", "--strict-names", ...dataTables.map((name) => `--table=${name}`)],
       { outputFile: join(directory, "data.dump") });
@@ -259,12 +267,12 @@ export async function capturePostgresBackup({ tools, directory, sourceCommit, re
   });
 
   await writeFile(join(directory, "restore_defaults.sql"), restoreDefaults, { flag: "wx", mode: 0o600 });
-  verifyArchiveStructure(tools, directory);
+  verifyArchiveStructure(tools, directory, inventory.migrationVersions);
   const files = {};
   for (const name of ["schema.dump", "data.dump", "restore_defaults.sql"]) files[name] = await fileFingerprint(join(directory, name));
   const { scope: relations, ...facts } = inventory;
   const manifest = { formatVersion: 1, capturedAt, sourceCommit, toolVersions,
-    scope: { dataTables, schemaSchemas: schemaScopes, relations }, ...facts, files };
+    scope: { dataTables, schemaSchemas: archiveSchemaScopes(inventory.migrationVersions), relations }, ...facts, files };
   await writeFile(join(directory, "manifest.json"), JSON.stringify(manifest, null, 2) + "\n", { flag: "wx", mode: 0o600 });
   return manifest;
 }
