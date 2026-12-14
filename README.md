@@ -2,7 +2,7 @@
 
 Logical PostgreSQL 17 backups for Nutrition Tracker. On protected `main`, GitHub Actions takes one consistent snapshot, encrypts it with age, uploads the encrypted archive to Google Drive, and verifies the downloaded ciphertext before recording a receipt. Automatic Google Drive deletion is disabled.
 
-New archives and receipts belong to `mynutritiontracker.app@gmail.com` in **My Drive → Nutrition Tracker Backups** and use that account’s storage allowance. Backups made before the 14 December 2026 cutover remain in the owner’s original Google Drive or in separately retained recovery storage. Both locations use the same offline age identity. Keep the original account’s Drive authorization available for recovering those older backups. [First verified backup in the application account](https://github.com/erikskof/nutrition-tracker-backups/actions/runs/49299191681)
+New archives and receipts belong to `mynutritiontracker.app@gmail.com` in **My Drive → Nutrition Tracker Backups** and use that account’s storage allowance. Backups made before the 14 December 2026 cutover remain in the owner’s original Google Drive or in separately retained recovery storage. Both locations use the same offline age identity. For historical backups in Drive, sign in directly to the owner’s original Google account to download the archive and receipt. The retired OAuth client is no longer needed. [First verified backup in the application account](https://github.com/erikskof/nutrition-tracker-backups/actions/runs/49299191681)
 
 ## Schedule and alerts
 
@@ -71,7 +71,7 @@ The workflow fails if capture, encryption, upload, download, digest comparison, 
 
 The local retention command lists the configured Drive folder and downloads matching receipts and encrypted archives by file ID. It verifies the receipt metadata, the ciphertext size and SHA-256, and that the listing stayed stable. It keeps the four newest verified pairs by capture time, including multiple backups from the same week. It skips unrelated, incomplete, malformed, or checksum-mismatched objects. Duplicate names or reused IDs involving any recognized pair suppress all deletion proposals. A Drive error or listing change stops the run before publishing a report. [rclone's ID-based file copy](https://rclone.org/drive/#copyid)
 
-After authorizing **read-only Drive access**, run from this repository root in PowerShell with Node 24, the installed rclone version from the backup workflow, and the matching `[nutrition-backup]` config and folder ID for the Drive location under review. Supply local paths outside any Git checkout on a private disk. The report's parent directory must exist and the report file must be new.
+After authorizing **read-only Drive access**, run from this repository root in PowerShell with Node 24, the installed rclone version from the backup workflow, and the active `[nutrition-backup]` config and folder ID for the application account. Supply local paths outside any Git checkout on a private disk. The report's parent directory must exist and the report file must be new.
 
 ```powershell
 $env:BACKUP_DRIVE_FOLDER_ID = '<production-folder-ID>'
