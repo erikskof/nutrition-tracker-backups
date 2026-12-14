@@ -10,12 +10,13 @@ export const dataTables = [...appTables.map((table) => `public.${table}`), "auth
 export const migrationVersions = ["20261113140529", "20261113140537", "20261120110525", "20261120111815", "20261123090000"];
 export const m10MigrationVersions = [...migrationVersions, "20261210120000"];
 export const m11MigrationVersions = [...m10MigrationVersions, "20261214120000"];
+export const m11OptionalMacroMigrationVersions = [...m11MigrationVersions, "20261214121000"];
 
 export function backupSchemaVersion(versions) {
   const history = JSON.stringify(versions);
   if (history === JSON.stringify(migrationVersions)) return "M9";
   if (history === JSON.stringify(m10MigrationVersions)) return "M10";
-  if (history === JSON.stringify(m11MigrationVersions)) return "M11";
+  if ([m11MigrationVersions, m11OptionalMacroMigrationVersions].some((versions) => history === JSON.stringify(versions))) return "M11";
   return null;
 }
 export const appFunctions = ["log_entries_require_source", "save_food", "save_recipe", "set_updated_at"];
