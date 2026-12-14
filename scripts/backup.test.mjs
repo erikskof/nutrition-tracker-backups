@@ -93,6 +93,9 @@ function mockTools(mode = "") {
         }
         if (statement.includes("'migrationVersions'")) {
           const result = structuredClone(inventory);
+          for (const key of ["backendTls", "defaultsReadOnly", "readAllData"]) {
+            if (!statement.includes("'" + key + "'")) delete result[key];
+          }
           if (mode === "m10") result.migrationVersions = m10MigrationVersions;
           if (mode === "m11") {
             result.migrationVersions = m11MigrationVersions;
