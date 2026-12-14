@@ -136,6 +136,9 @@ const snapshotInventorySql = `
   select jsonb_build_object(
     'serverVersion', current_setting('server_version'), 'serverVersionNumber', current_setting('server_version_num')::integer,
     'role', current_user, 'database', current_database(), 'isReadOnly', current_setting('transaction_read_only') = 'on',
+    'backendTls', coalesce((select ssl from pg_stat_ssl where pid = pg_backend_pid()), false),
+    'defaultsReadOnly', current_setting('default_transaction_read_only') = 'on',
+    'readAllData', pg_has_role(current_user, 'pg_read_all_data', 'USAGE'),
     'scope', (select jsonb_agg(nspname || '.' || relname order by nspname,relname) from pg_class
       join pg_namespace on relnamespace = pg_namespace.oid where nspname in ('public','supabase_migrations')
       and relkind in ('r','p','v','m','S','f')),
