@@ -9,7 +9,7 @@ import { rootCertificates } from "node:tls";
 import { test } from "node:test";
 import { backupMessage, postgresImage, runBackup } from "./backup.mjs";
 import { chooseWeeklyBackups } from "./drive-transfer.mjs";
-import { appFunctions, appTables, dataTables, migrationVersions, m10MigrationVersions, m11MigrationVersions, archiveFunctions } from "./postgres-backup-capture.mjs";
+import { appFunctions, appTables, dataTables, migrationVersions, m10MigrationVersions, m11MigrationVersions, m11OptionalMacroMigrationVersions, m15MigrationVersions, archiveFunctions } from "./postgres-backup-capture.mjs";
 
 const settings = "[nutrition-backup]\ntype = drive\nscope = drive.file\nclient_id = sample.apps.googleusercontent.com\n" +
   "client_secret = mock-oauth-secret\ntoken = " + JSON.stringify({
@@ -31,6 +31,27 @@ const snapshot = "00000001-00000001-1";
 const plaintextRow = "synthetic owner nutrition row";
 const ciphertext = Buffer.from("sealed synthetic content");
 const receiptSuffix = ".verified.json";
+const rollout = "2026-12-17 01:02:03.123456+00";
+const onboarding = {
+  relations: [
+    { name: "user_settings", kind: "r", owner: "postgres", rls: true },
+    { name: "onboarding_window", kind: "v", owner: "postgres", options: ["security_invoker=true"] },
+  ],
+  columns: [
+    ["user_settings", "onboarding_status", "text", false, "", null],
+    ["onboarding_window", "rollout_at", "timestamp with time zone", false, "", null],
+    ["onboarding_window", "has_settings", "boolean", false, "", null],
+  ],
+  constraints: [{ name: "user_settings_onboarding_status_check", table: "user_settings", validated: true,
+    definition: "CHECK ((onboarding_status = ANY (ARRAY['offered'::text, 'completed'::text, 'dismissed'::text])))" }],
+  onboardingAccess: true,
+  onboardingView: ` SELECT '${rollout}'::timestamp with time zone AS rollout_at,
+    (s.user_id IS NOT NULL) AS has_settings
+   FROM (( SELECT auth.uid() AS id) owner
+     LEFT JOIN user_settings s ON ((s.user_id = owner.id)))
+  WHERE ((owner.id IS NOT NULL) AND (s.onboarding_status IS NULL));`,
+};
+
 const inventory = {
   role: "nutrition_backup", database: "postgres", serverVersion: "17.11", serverVersionNumber: 170011,
   isReadOnly: true, backendTls: true, defaultsReadOnly: true, readAllData: true, authInstances: "0",
@@ -51,6 +72,8 @@ const toc = (entries) => entries.map((entry, index) => (index + 1) + "; 1 1 " + 
 const success = (stdout = "") => ({ status: 0, stdout });
 
 function mockTools(mode = "") {
+  const m15 = mode.startsWith("m15");
+  const runtime = mode.startsWith("m11") || m15;
   const calls = [];
   const files = new Map();
   const sql = [];
@@ -97,9 +120,18 @@ function mockTools(mode = "") {
             if (!statement.includes("'" + key + "'")) delete result[key];
           }
           if (mode === "m10") result.migrationVersions = m10MigrationVersions;
-          if (mode === "m11") {
-            result.migrationVersions = m11MigrationVersions;
-            result.security.functions = archiveFunctions(m11MigrationVersions).map((name) => ({ name }));
+          if (runtime) {
+            result.migrationVersions = m15 ? m15MigrationVersions : mode === "m11" ? m11MigrationVersions : m11OptionalMacroMigrationVersions;
+            result.security.functions = archiveFunctions(result.migrationVersions).map((name) => ({ name }));
+          }
+          if (m15) {
+            result.scope.push("public.onboarding_window");
+            Object.assign(result.security, structuredClone(onboarding));
+            if (mode === "m15-extra") result.scope.push("public.extra");
+            if (mode === "m15-grant") result.security.onboardingAccess = false;
+            if (mode === "m15-clock") result.security.onboardingView = "SELECT now() AS rollout_at";
+            if (mode === "m15-column") result.security.columns[0][3] = true;
+            if (mode === "m15-history") result.migrationVersions = [...m11MigrationVersions, "20261217120000"];
           }
           if (mode === "unknown-history") result.migrationVersions = [...m10MigrationVersions, "20261211000000"];
           if (mode === "scope") result.dependencies.push({ schema: "auth", managed: "auth.sessions" });
@@ -137,7 +169,7 @@ function mockTools(mode = "") {
           if (args.includes("--data-only")) {
             assert.deepEqual(args.filter((arg) => arg.startsWith("--table=")), dataTables.map((table) => "--table=" + table));
           }
-          if (args.includes("--schema-only")) assert.equal(args.includes("--schema=off_runtime"), mode === "m11");
+          if (args.includes("--schema-only")) assert.equal(args.includes("--schema=off_runtime"), runtime);
           if (mode === "dump") return fail();
           writeFileSync(options.stdio[1], args.includes("--data-only") ? plaintextRow : "synthetic schema");
           return success();
@@ -146,8 +178,13 @@ function mockTools(mode = "") {
         assert.ok(!activeSnapshot && args.includes("--network=none") && !args.includes("--mount"));
         if (!args.includes("--list")) return success();
         const raw = readFileSync(options.stdio[0], "utf8");
-        if (raw !== plaintextRow) return success(toc(mode === "m11"
-          ? [...schemaToc, "TABLE off_runtime request_budget postgres", "FUNCTION public reserve_off_request(text) postgres"] : schemaToc));
+        if (raw !== plaintextRow) {
+          const schema = [...schemaToc];
+          if (runtime) schema.push("TABLE off_runtime request_budget postgres", "FUNCTION public reserve_off_request(text) postgres");
+          if (m15 && mode !== "m15-missing") schema.push("VIEW public onboarding_window postgres");
+          if (mode === "m15-unknown") schema.push("VIEW public unexpected postgres");
+          return success(toc(schema));
+        }
         const tables = mode === "bad-toc" ? dataTables.slice(1) : dataTables;
         return success(toc(tables.map((table) => "TABLE DATA " + table.replace(".", " ") + " postgres")));
       }
@@ -260,6 +297,26 @@ test("captures M11 provenance while omitting volatile request budget rows", asyn
   assert.deepEqual(f.manifest().scope.schemaSchemas, ["public", "supabase_migrations", "off_runtime"]);
   assert.deepEqual(f.manifest().scope.dataTables, dataTables);
 });
+
+for (const [mode, versions] of [["m11-macros", m11OptionalMacroMigrationVersions], ["m15", m15MigrationVersions]]) {
+  test("preserves exact history, runtime schema and snapshot inventory for " + mode, async (t) => {
+    const f = await fixture(t, mode);
+    await f.execute();
+    const manifest = f.manifest();
+    assert.deepEqual(manifest.migrationVersions, versions);
+    assert.deepEqual(manifest.scope.schemaSchemas, ["public", "supabase_migrations", "off_runtime"]);
+    assert.deepEqual(manifest.scope.dataTables, dataTables);
+    if (mode === "m15") assert.equal(manifest.security.onboardingView, onboarding.onboardingView);
+  });
+}
+
+for (const mode of ["m15-extra", "m15-grant", "m15-clock", "m15-column", "m15-history", "m15-missing", "m15-unknown"]) {
+  test("rejects schema drift before packaging: " + mode, async (t) => {
+    const f = await fixture(t, mode);
+    await assert.rejects(f.execute(), /archive validation failed/);
+    assert.ok(f.calls.every(({ program }) => program === "docker"));
+  });
+}
 
 test("rejects unknown history before either dump or transfer", async (t) => {
   const f = await fixture(t, "unknown-history");

@@ -12,19 +12,23 @@ export const m10MigrationVersions = [...migrationVersions, "20261210120000"];
 export const m11MigrationVersions = [...m10MigrationVersions, "20261214120000"];
 export const m11OptionalMacroMigrationVersions = [...m11MigrationVersions, "20261214121000"];
 
+export const m15MigrationVersions = [...m11OptionalMacroMigrationVersions, "20261217120000"];
+
 export function backupSchemaVersion(versions) {
   const history = JSON.stringify(versions);
   if (history === JSON.stringify(migrationVersions)) return "M9";
   if (history === JSON.stringify(m10MigrationVersions)) return "M10";
   if ([m11MigrationVersions, m11OptionalMacroMigrationVersions].some((versions) => history === JSON.stringify(versions))) return "M11";
+  if (history === JSON.stringify(m15MigrationVersions)) return "M15";
   return null;
 }
 export const appFunctions = ["log_entries_require_source", "save_food", "save_recipe", "set_updated_at"];
 const schemaScopes = ["public", "supabase_migrations"];
+const hasOffRuntime = (versions) => ["M11", "M15"].includes(backupSchemaVersion(versions));
 export const archiveSchemaScopes = (versions) =>
-  backupSchemaVersion(versions) === "M11" ? [...schemaScopes, "off_runtime"] : schemaScopes;
+  hasOffRuntime(versions) ? [...schemaScopes, "off_runtime"] : schemaScopes;
 export const archiveFunctions = (versions) =>
-  backupSchemaVersion(versions) === "M11" ? ["log_entries_require_source", "reserve_off_request", ...appFunctions.slice(1)] : appFunctions;
+  hasOffRuntime(versions) ? ["log_entries_require_source", "reserve_off_request", ...appFunctions.slice(1)] : appFunctions;
 const snapshotPattern = /^[0-9A-F]{8}-[0-9A-F]{8}-[0-9]+$/i;
 const psqlArgs = ["-X", "--no-password", "-qAt", "-v", "ON_ERROR_STOP=1"];
 
@@ -127,7 +131,15 @@ export const securityInventorySql = `
     'functionPrivileges', (select jsonb_agg(jsonb_build_array(proname,name,
       case when name = 'PUBLIC' then exists(select from aclexplode(coalesce(proacl,acldefault('f',proowner))) where grantee = 0 and privilege_type = 'EXECUTE')
       else has_function_privilege(name,oid,'EXECUTE') end) order by proname,name) from funcs cross join api_roles)
-  )`;
+  ) || coalesce((select jsonb_build_object(
+    'onboardingView', pg_get_viewdef(v.oid),
+    'onboardingAccess', (
+      (select count(*) = 1 and bool_and(grantee = 'authenticated'::regrole and privilege_type = 'SELECT' and not is_grantable)
+       from aclexplode(v.relacl) where grantee <> v.relowner)
+      and not exists (select from pg_attribute where attrelid = v.oid and attacl is not null)
+      and not exists (select from api_roles cross join unnest(array['SELECT','INSERT','UPDATE','DELETE','TRUNCATE','REFERENCES','TRIGGER','MAINTAIN']) p
+        where name <> 'PUBLIC' and has_table_privilege(name,v.oid,p) <> (name = 'authenticated' and p = 'SELECT'))
+    )) from rels v where v.relname = 'onboarding_window'), '{}'::jsonb)`;
 
 export const countsSql = `select jsonb_build_object(${dataTables.map((table) => `'${table}', (select count(*)::text from ${table})`).join(", ")})`;
 export const migrationsSql = `select jsonb_agg(version order by version) from ${migrationTable}`;
@@ -174,7 +186,7 @@ async function withSnapshot(tools, capture) {
     return line.value;
   };
   try {
-    session.stdin.write("begin isolation level repeatable read read only;\nset local row_security = off;\n");
+    session.stdin.write("begin isolation level repeatable read read only;\nset local row_security = off;\nset local timezone = 'UTC';\n");
     const snapshot = await query("select pg_export_snapshot()");
     assertCapture(snapshotPattern.test(snapshot), "Invalid exported PostgreSQL snapshot.");
     const result = await capture(snapshot, query);
@@ -204,6 +216,43 @@ function tocEntries(list) {
   return list.split(/\r?\n/).filter((line) => /^\d+;/.test(line)).map((line) => line.replace(/^\d+;\s+\d+\s+\d+\s+/, ""));
 }
 
+// Compare the deparsed PG17 literal, never a JS Date (which loses microseconds).
+export function validateSchema(versions, relations, security) {
+  const version = backupSchemaVersion(versions);
+  assertCapture(version, "Unexpected migration history.");
+  const scope = [...dataTables.filter((name) => !name.startsWith("auth.")), "public.daily_nutrition_totals"];
+  if (version === "M15") scope.push("public.onboarding_window");
+  assertCapture(JSON.stringify([...relations].sort()) === JSON.stringify(scope.sort()), "Unexpected application or history relations.");
+  assertCapture(JSON.stringify(security.functions.map(({ name }) => name)) === JSON.stringify(archiveFunctions(versions)),
+    "Unexpected application routines.");
+  const status = security.columns?.filter(([, column]) => column === "onboarding_status") ?? [];
+  if (version !== "M15") {
+    assertCapture(!status.length && !Object.hasOwn(security, "onboardingView"), "Onboarding objects predate M15.");
+    return;
+  }
+  const settings = security.relations.find(({ name }) => name === "user_settings");
+  const view = security.relations.find(({ name }) => name === "onboarding_window");
+  const constraint = security.constraints.find(({ name }) => name === "user_settings_onboarding_status_check");
+  assertCapture(settings?.kind === "r" && settings.rls && settings.owner === "postgres" &&
+    JSON.stringify(status) === JSON.stringify([["user_settings", "onboarding_status", "text", false, "", null]]) &&
+    constraint?.table === "user_settings" && constraint.validated &&
+    constraint.definition === "CHECK ((onboarding_status = ANY (ARRAY['offered'::text, 'completed'::text, 'dismissed'::text])))",
+  "Unexpected onboarding status column, RLS or constraint.");
+  assertCapture(view?.kind === "v" && view.owner === "postgres" && security.onboardingAccess === true &&
+    JSON.stringify(view.options) === '["security_invoker=true"]' &&
+    JSON.stringify(security.columns.filter(([table]) => table === "onboarding_window")) === JSON.stringify([
+      ["onboarding_window", "rollout_at", "timestamp with time zone", false, "", null],
+      ["onboarding_window", "has_settings", "boolean", false, "", null],
+    ]), "Unexpected onboarding view columns or access.");
+  const definition = security.onboardingView?.trim().replace(/\s+/g, " ");
+  const literal = definition?.match(/^SELECT '(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(?:\.\d{1,6})?\+00)'/)?.[1];
+  assertCapture(literal && definition === "SELECT '" + literal + "'::timestamp with time zone AS rollout_at, " +
+    "(s.user_id IS NOT NULL) AS has_settings FROM (( SELECT auth.uid() AS id) owner " +
+    "LEFT JOIN user_settings s ON ((s.user_id = owner.id))) WHERE ((owner.id IS NOT NULL) AND (s.onboarding_status IS NULL));",
+  "Unexpected onboarding view definition or rollout literal.");
+  return literal;
+}
+
 export function verifyArchiveStructure(tools, directory, versions = migrationVersions) {
   const schema = join(directory, "schema.dump");
   const data = join(directory, "data.dump");
@@ -224,7 +273,16 @@ export function verifyArchiveStructure(tools, directory, versions = migrationVer
   for (const name of archiveFunctions(versions)) {
     assertCapture(definitions.some((entry) => entry.startsWith(`FUNCTION public ${name}(`)), `Missing function definition for ${name}.`);
   }
-  if (backupSchemaVersion(versions) === "M11") {
+  const version = backupSchemaVersion(versions);
+  assertCapture(version, "Unsupported archive history.");
+  const objects = definitions.filter((item) => /^(?:TABLE|VIEW|MATERIALIZED VIEW|FOREIGN TABLE|SEQUENCE|FUNCTION|PROCEDURE) /.test(item))
+    .map((item) => item.split("(")[0].split(" ").slice(0, 3).join(" ")).sort();
+  const expected = [...appTables.map((name) => "TABLE public " + name), "TABLE supabase_migrations schema_migrations",
+    "VIEW public daily_nutrition_totals", ...archiveFunctions(versions).map((name) => "FUNCTION public " + name)];
+  if (version === "M15") expected.push("VIEW public onboarding_window");
+  if (hasOffRuntime(versions)) expected.push("TABLE off_runtime request_budget");
+  assertCapture(JSON.stringify(objects) === JSON.stringify(expected.sort()), "Unexpected archive definitions.");
+  if (hasOffRuntime(versions)) {
     assertCapture(definitions.some((entry) => entry.startsWith("TABLE off_runtime request_budget ")),
       "Missing definition for the OFF request budget.");
   }
@@ -253,10 +311,7 @@ export async function capturePostgresBackup({ tools, directory, sourceCommit, re
     const result = JSON.parse(await query(snapshotInventorySql));
     assertCapture(result.serverVersionNumber >= 170000 && result.serverVersionNumber < 180000 && result.isReadOnly &&
       result.role === "nutrition_backup" && result.database === "postgres", "Unexpected server version, database, or snapshot role.");
-    const scope = [...dataTables.filter((name) => !name.startsWith("auth.")), "public.daily_nutrition_totals"].sort();
-    assertCapture(JSON.stringify([...result.scope].sort()) === JSON.stringify(scope), "Unexpected application or history relations.");
-    assertCapture(backupSchemaVersion(result.migrationVersions), "Unexpected migration history.");
-    assertCapture(JSON.stringify(result.security.functions.map(({ name }) => name)) === JSON.stringify(archiveFunctions(result.migrationVersions)), "Unexpected application routines.");
+    validateSchema(result.migrationVersions, result.scope, result.security);
     const unexpected = result.dependencies.filter(({ direction, schema, managed }) =>
       direction !== "references" || schema !== "auth" || !["auth.users", "auth.users.id", "auth.users_pkey", "auth.uid()"].includes(managed));
     assertCapture(unexpected.length === 0, `Unexpected managed dependencies: ${JSON.stringify(unexpected)}`);
