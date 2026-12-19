@@ -9,7 +9,7 @@ import { rootCertificates } from "node:tls";
 import { test } from "node:test";
 import { backupMessage, postgresImage, runBackup } from "./backup.mjs";
 import { chooseWeeklyBackups } from "./drive-transfer.mjs";
-import { appFunctions, appTables, dataTables, migrationVersions, m10MigrationVersions, m11MigrationVersions, m11OptionalMacroMigrationVersions, m15MigrationVersions, archiveFunctions } from "./postgres-backup-capture.mjs";
+import { appFunctions, appTables, dataTables, migrationVersions, m10MigrationVersions, m11MigrationVersions, m11OptionalMacroMigrationVersions, m15MigrationVersions, b2MigrationVersions, offAccountBudgetMigrationVersions, backupSchemaVersion, countsSql, archiveFunctions } from "./postgres-backup-capture.mjs";
 
 const settings = "[nutrition-backup]\ntype = drive\nscope = drive.file\nclient_id = sample.apps.googleusercontent.com\n" +
   "client_secret = mock-oauth-secret\ntoken = " + JSON.stringify({
@@ -72,7 +72,9 @@ const toc = (entries) => entries.map((entry, index) => (index + 1) + "; 1 1 " + 
 const success = (stdout = "") => ({ status: 0, stdout });
 
 function mockTools(mode = "") {
-  const m15 = mode.startsWith("m15");
+  const final = mode.startsWith("off");
+  const snapshots = final || mode.startsWith("b2");
+  const m15 = snapshots || mode.startsWith("m15");
   const runtime = mode.startsWith("m11") || m15;
   const calls = [];
   const files = new Map();
@@ -122,11 +124,15 @@ function mockTools(mode = "") {
           if (mode === "m10") result.migrationVersions = m10MigrationVersions;
           if (runtime) {
             result.migrationVersions = m15 ? m15MigrationVersions : mode === "m11" ? m11MigrationVersions : m11OptionalMacroMigrationVersions;
+            if (snapshots) result.migrationVersions = final ? offAccountBudgetMigrationVersions : b2MigrationVersions;
+            result.runtimeReadOnly = mode !== "off-write";
             result.security.functions = archiveFunctions(result.migrationVersions).map((name) => ({ name }));
           }
           if (m15) {
             result.scope.push("public.onboarding_window");
             Object.assign(result.security, structuredClone(onboarding));
+            if (mode === "b2-missing-rpc") result.security.functions.shift();
+            if (mode === "off-extra-rpc") result.security.functions.push({ name: "extra" });
             if (mode === "m15-extra") result.scope.push("public.extra");
             if (mode === "m15-grant") result.security.onboardingAccess = false;
             if (mode === "m15-clock") result.security.onboardingView = "SELECT now() AS rollout_at";
@@ -180,12 +186,23 @@ function mockTools(mode = "") {
         const raw = readFileSync(options.stdio[0], "utf8");
         if (raw !== plaintextRow) {
           const schema = [...schemaToc];
-          if (runtime) schema.push("TABLE off_runtime request_budget postgres", "FUNCTION public reserve_off_request(text) postgres");
+          if (runtime && mode !== "off-no-schema") schema.push("SCHEMA - off_runtime postgres");
+          if (runtime && mode !== "off-no-global") schema.push("TABLE off_runtime request_budget postgres", "FUNCTION public reserve_off_request(text) postgres");
+          if (snapshots) {
+            if (mode !== "off-no-export") schema.push("FUNCTION public export_account(boolean) postgres");
+            if (mode !== "b2-no-recipe") schema.push(mode === "off-signature"
+              ? "FUNCTION public read_recipe_snapshot(text) postgres" : "FUNCTION public read_recipe_snapshot(uuid) postgres");
+          }
+          if ((final && mode !== "off-no-account") || mode === "b2-account") schema.push("TABLE off_runtime account_request_budget postgres");
           if (m15 && mode !== "m15-missing") schema.push("VIEW public onboarding_window postgres");
           if (mode === "m15-unknown") schema.push("VIEW public unexpected postgres");
           return success(toc(schema));
         }
         const tables = mode === "bad-toc" ? dataTables.slice(1) : dataTables;
+        if (mode === "off-global-data" || mode === "off-account-data") {
+          const table = mode === "off-global-data" ? "request_budget" : "account_request_budget";
+          return success(toc([...tables, "off_runtime." + table].map((name) => "TABLE DATA " + name.replace(".", " ") + " postgres")));
+        }
         return success(toc(tables.map((table) => "TABLE DATA " + table.replace(".", " ") + " postgres")));
       }
       if (program === "tar") {
@@ -310,7 +327,39 @@ for (const [mode, versions] of [["m11-macros", m11OptionalMacroMigrationVersions
   });
 }
 
-for (const mode of ["m15-extra", "m15-grant", "m15-clock", "m15-column", "m15-history", "m15-missing", "m15-unknown"]) {
+test("only complete, ordered snapshot histories extend M15", () => {
+  const pair = [...m15MigrationVersions, "20261219120000", "20261219121000"];
+  const last = "20261219122000";
+  assert.equal(backupSchemaVersion(pair), "B2");
+  assert.equal(backupSchemaVersion([...pair, last]), "OFF account budget");
+  for (const invalid of [pair.slice(0, -1), [...m15MigrationVersions, pair.at(-1)], [...m15MigrationVersions, last],
+    [...m15MigrationVersions, pair.at(-1), pair.at(-2)], [...pair, last, last], [...pair, "20261219123000"]]) {
+    assert.equal(backupSchemaVersion(invalid), null);
+  }
+});
+
+for (const [mode, versions] of [["b2", b2MigrationVersions], ["off", offAccountBudgetMigrationVersions]]) {
+  test("preserves both RPCs and the original cutoff without budget data for " + mode, async (t) => {
+    const f = await fixture(t, mode);
+    await f.execute();
+    const manifest = f.manifest();
+    assert.equal(manifest.formatVersion, 1);
+    assert.deepEqual(manifest.migrationVersions, versions);
+    assert.deepEqual(manifest.scope.schemaSchemas, ["public", "supabase_migrations", "off_runtime"]);
+    assert.equal(manifest.security.onboardingView, onboarding.onboardingView);
+    assert.deepEqual(manifest.security.functions.map(({ name }) => name), [
+      "export_account", "log_entries_require_source", "read_recipe_snapshot", "reserve_off_request",
+      "save_food", "save_recipe", "set_updated_at",
+    ]);
+    assert.equal(manifest.scope.dataTables.length, 10);
+    assert.ok(manifest.scope.dataTables.every((table) => !table.startsWith("off_runtime.")));
+    assert.doesNotMatch(countsSql, /off_runtime|request_budget/);
+  });
+}
+
+for (const mode of ["off-write", "off-no-schema", "off-no-global", "off-no-account", "off-no-export", "b2-no-recipe",
+  "off-signature", "off-global-data", "off-account-data", "b2-account", "b2-missing-rpc", "off-extra-rpc",
+  "m15-extra", "m15-grant", "m15-clock", "m15-column", "m15-history", "m15-missing", "m15-unknown"]) {
   test("rejects schema drift before packaging: " + mode, async (t) => {
     const f = await fixture(t, mode);
     await assert.rejects(f.execute(), /archive validation failed/);
