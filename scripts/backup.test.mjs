@@ -9,7 +9,7 @@ import { rootCertificates } from "node:tls";
 import { test } from "node:test";
 import { backupMessage, postgresImage, runBackup } from "./backup.mjs";
 import { chooseWeeklyBackups } from "./drive-transfer.mjs";
-import { appFunctions, appTables, dataTables, migrationVersions, m10MigrationVersions, m11MigrationVersions, m11OptionalMacroMigrationVersions, m15MigrationVersions, b2MigrationVersions, offAccountBudgetMigrationVersions, backupSchemaVersion, countsSql, archiveFunctions } from "./postgres-backup-capture.mjs";
+import { appFunctions, appTables, dataTables, migrationVersions, m10MigrationVersions, m11MigrationVersions, m11OptionalMacroMigrationVersions, m15MigrationVersions, b2MigrationVersions, offAccountBudgetMigrationVersions, m17MigrationVersions, backupSchemaVersion, countsSql, archiveDataTables, archiveFunctions } from "./postgres-backup-capture.mjs";
 
 const settings = "[nutrition-backup]\ntype = drive\nscope = drive.file\nclient_id = sample.apps.googleusercontent.com\n" +
   "client_secret = mock-oauth-secret\ntoken = " + JSON.stringify({
@@ -72,7 +72,9 @@ const toc = (entries) => entries.map((entry, index) => (index + 1) + "; 1 1 " + 
 const success = (stdout = "") => ({ status: 0, stdout });
 
 function mockTools(mode = "") {
-  const final = mode.startsWith("off");
+  const m17 = mode.startsWith("m17");
+  const final = m17 || mode.startsWith("off");
+  const approvedTables = m17 ? [...dataTables, "ai_runtime.eligibility"] : dataTables;
   const snapshots = final || mode.startsWith("b2");
   const m15 = snapshots || mode.startsWith("m15");
   const runtime = mode.startsWith("m11") || m15;
@@ -116,6 +118,14 @@ function mockTools(mode = "") {
           activeSnapshot = true;
           session.stdout.write(snapshot + "\n");
         }
+        if (statement.startsWith("select jsonb_agg(version order by version)")) {
+          const versions = mode === "unknown-history" ? [...m10MigrationVersions, "20261211000000"]
+            : mode === "m15-history" ? [...m11MigrationVersions, "20261217120000"]
+              : m17 ? m17MigrationVersions : final ? offAccountBudgetMigrationVersions : snapshots ? b2MigrationVersions
+                : m15 ? m15MigrationVersions : mode === "m11" ? m11MigrationVersions
+                  : runtime ? m11OptionalMacroMigrationVersions : mode === "m10" ? m10MigrationVersions : migrationVersions;
+          session.stdout.write(JSON.stringify(versions) + "\n");
+        }
         if (statement.includes("'migrationVersions'")) {
           const result = structuredClone(inventory);
           for (const key of ["backendTls", "defaultsReadOnly", "readAllData"]) {
@@ -128,6 +138,20 @@ function mockTools(mode = "") {
             result.runtimeReadOnly = mode !== "off-write";
             result.security.functions = archiveFunctions(result.migrationVersions).map((name) => ({ name }));
           }
+          result.hasAiSchema = m17 || mode === "off-ai-schema";
+          if (m17) {
+            assert.match(statement, /pg_get_viewdef\(v\.oid\)/);
+            result.migrationVersions = m17MigrationVersions;
+            result.aiBackupReadOnly = mode !== "m17-write";
+            result.counts["ai_runtime.eligibility"] = "2";
+            result.security.functions = archiveFunctions(m17MigrationVersions).map((name) => ({ name }));
+            const detail = Object.fromEntries(["runtimeRole", "objects", "grants", "policies", "view", "dependencies", "transition"]
+              .map((key) => [key, mode !== "m17-drift-" + key]));
+            result.security.aiRuntime = { detail, passed: Object.values(detail).every(Boolean) };
+            if (mode === "m17-changed-history") result.migrationVersions = offAccountBudgetMigrationVersions;
+          }
+          result.counts["supabase_migrations.schema_migrations"] = String(result.migrationVersions.length);
+          if (mode === "m17-history-count") result.counts["supabase_migrations.schema_migrations"] = "0";
           if (m15) {
             result.scope.push("public.onboarding_window");
             Object.assign(result.security, structuredClone(onboarding));
@@ -173,9 +197,12 @@ function mockTools(mode = "") {
         if (tool === "pg_dump") {
           assert.ok(activeSnapshot && args.includes("--snapshot=" + snapshot));
           if (args.includes("--data-only")) {
-            assert.deepEqual(args.filter((arg) => arg.startsWith("--table=")), dataTables.map((table) => "--table=" + table));
+            assert.deepEqual(args.filter((arg) => arg.startsWith("--table=")), approvedTables.map((table) => "--table=" + table));
           }
-          if (args.includes("--schema-only")) assert.equal(args.includes("--schema=off_runtime"), runtime);
+          if (args.includes("--schema-only")) {
+            assert.equal(args.includes("--schema=off_runtime"), runtime);
+            assert.equal(args.includes("--schema=ai_runtime"), m17);
+          }
           if (mode === "dump") return fail();
           writeFileSync(options.stdio[1], args.includes("--data-only") ? plaintextRow : "synthetic schema");
           return success();
@@ -194,11 +221,21 @@ function mockTools(mode = "") {
               ? "FUNCTION public read_recipe_snapshot(text) postgres" : "FUNCTION public read_recipe_snapshot(uuid) postgres");
           }
           if ((final && mode !== "off-no-account") || mode === "b2-account") schema.push("TABLE off_runtime account_request_budget postgres");
+          if (m17) {
+            if (mode !== "m17-missing-schema") schema.push("SCHEMA - ai_runtime postgres");
+            schema.push("TABLE ai_runtime control postgres", "TABLE ai_runtime eligibility postgres",
+              "TABLE ai_runtime attempt postgres", "VIEW ai_runtime verified_accounts postgres",
+              "FUNCTION public transition_ai_attempt(text, text, uuid, uuid, jsonb) " +
+                (mode === "m17-wrong-owner" ? "postgres" : "nutrition_ai_runtime"));
+          }
           if (m15 && mode !== "m15-missing") schema.push("VIEW public onboarding_window postgres");
           if (mode === "m15-unknown") schema.push("VIEW public unexpected postgres");
           return success(toc(schema));
         }
-        const tables = mode === "bad-toc" ? dataTables.slice(1) : dataTables;
+        const tables = mode === "bad-toc" ? dataTables.slice(1) : [...approvedTables];
+        if (mode === "m17-no-eligibility") tables.pop();
+        if (mode === "m17-control-data") tables.push("ai_runtime.control");
+        if (mode === "m17-attempt-data") tables.push("ai_runtime.attempt");
         if (mode === "off-global-data" || mode === "off-account-data") {
           const table = mode === "off-global-data" ? "request_budget" : "account_request_budget";
           return success(toc([...tables, "off_runtime." + table].map((name) => "TABLE DATA " + name.replace(".", " ") + " postgres")));
@@ -441,3 +478,49 @@ test("workflow allows only Sunday scheduling and manual runs on main without aut
   assert.ok(actions.every(([, pin]) => pin.length === 40));
   assert.equal((yml.match(/\$\{\{\s*secrets\./g) ?? []).length, 2);
 });
+
+test("M17 requires the complete ordered OFF history plus the finalized migration", () => {
+  const prior = [...offAccountBudgetMigrationVersions];
+  const version = "20261221123000";
+  assert.deepEqual(m17MigrationVersions, [...prior, version]);
+  assert.equal(backupSchemaVersion([...prior, version]), "M17");
+  for (const invalid of [[version], [...prior.slice(0, -1), version], [...prior, version, version],
+    [version, ...prior], [...prior, "20261221123001"], [...prior, version, "20261221123001"]]) {
+    assert.equal(backupSchemaVersion(invalid), null);
+  }
+});
+
+test("M17 captures eligibility and the private definitions in a format 1 archive", async (t) => {
+  const f = await fixture(t, "m17");
+  await f.execute();
+  const manifest = f.manifest();
+  const expected = [...dataTables, "ai_runtime.eligibility"];
+  assert.equal(manifest.formatVersion, 1);
+  assert.deepEqual(manifest.migrationVersions, m17MigrationVersions);
+  assert.deepEqual(archiveDataTables(m17MigrationVersions), expected);
+  assert.deepEqual(manifest.scope.dataTables, expected);
+  assert.deepEqual(Object.keys(manifest.counts), expected);
+  assert.equal(manifest.counts["ai_runtime.eligibility"], "2");
+  assert.deepEqual(manifest.scope.schemaSchemas, ["public", "supabase_migrations", "off_runtime", "ai_runtime"]);
+  assert.equal(manifest.security.aiRuntime.passed, true);
+  assert.equal(Object.hasOwn(manifest, "aiBackupReadOnly"), false);
+});
+
+for (const mode of ["off-ai-schema", "m17-write", "m17-changed-history", "m17-history-count",
+  ...["runtimeRole", "objects", "grants", "policies", "view", "dependencies", "transition"].map((key) => "m17-drift-" + key)]) {
+  test("rejects inconsistent M17 inventory before dumping: " + mode, async (t) => {
+    const f = await fixture(t, mode);
+    await assert.rejects(f.execute(), /archive validation failed/);
+    assert.equal(f.sql.at(-1), "rollback;\n");
+    assert.ok(f.calls.every(({ program, args }) => program === "docker" &&
+      (!args.includes("pg_dump") || args.includes("--version"))));
+  });
+}
+
+for (const mode of ["m17-missing-schema", "m17-wrong-owner", "m17-no-eligibility", "m17-control-data", "m17-attempt-data"]) {
+  test("rejects M17 archive drift before encryption: " + mode, async (t) => {
+    const f = await fixture(t, mode);
+    await assert.rejects(f.execute(), /archive validation failed/);
+    assert.ok(f.calls.every(({ program }) => program === "docker"));
+  });
+}

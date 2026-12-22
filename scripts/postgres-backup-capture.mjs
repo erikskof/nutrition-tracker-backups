@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { createReadStream } from "node:fs";
+import { createReadStream, readFileSync } from "node:fs";
 import { readFile, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -15,6 +15,9 @@ export const m11OptionalMacroMigrationVersions = [...m11MigrationVersions, "2026
 export const m15MigrationVersions = [...m11OptionalMacroMigrationVersions, "20261217120000"];
 export const b2MigrationVersions = [...m15MigrationVersions, "20261219120000", "20261219121000"];
 export const offAccountBudgetMigrationVersions = [...b2MigrationVersions, "20261219122000"];
+export const m17MigrationVersions = [...offAccountBudgetMigrationVersions, "20261221123000"];
+export const archiveDataTables = (versions) => backupSchemaVersion(versions) === "M17"
+  ? [...dataTables, "ai_runtime.eligibility"] : dataTables;
 
 export function backupSchemaVersion(versions) {
   const history = JSON.stringify(versions);
@@ -24,22 +27,25 @@ export function backupSchemaVersion(versions) {
   if (history === JSON.stringify(m15MigrationVersions)) return "M15";
   if (history === JSON.stringify(b2MigrationVersions)) return "B2";
   if (history === JSON.stringify(offAccountBudgetMigrationVersions)) return "OFF account budget";
+  if (history === JSON.stringify(m17MigrationVersions)) return "M17";
   return null;
 }
 export const appFunctions = ["log_entries_require_source", "save_food", "save_recipe", "set_updated_at"];
 const schemaScopes = ["public", "supabase_migrations"];
-const hasSnapshots = (version) => ["B2", "OFF account budget"].includes(version);
+const hasSnapshots = (version) => ["B2", "OFF account budget", "M17"].includes(version);
 const hasOnboarding = (version) => version === "M15" || hasSnapshots(version);
 const hasOffRuntime = (versions) => {
   const version = backupSchemaVersion(versions);
   return version === "M11" || hasOnboarding(version);
 };
 export const archiveSchemaScopes = (versions) =>
-  hasOffRuntime(versions) ? [...schemaScopes, "off_runtime"] : schemaScopes;
+  backupSchemaVersion(versions) === "M17" ? [...schemaScopes, "off_runtime", "ai_runtime"]
+    : hasOffRuntime(versions) ? [...schemaScopes, "off_runtime"] : schemaScopes;
 export function archiveFunctions(versions) {
   const names = [...appFunctions];
   if (hasOffRuntime(versions)) names.push("reserve_off_request");
   if (hasSnapshots(backupSchemaVersion(versions))) names.push("export_account", "read_recipe_snapshot");
+  if (backupSchemaVersion(versions) === "M17") names.push("transition_ai_attempt");
   return names.sort();
 }
 const snapshotPattern = /^[0-9A-F]{8}-[0-9A-F]{8}-[0-9]+$/i;
@@ -102,7 +108,9 @@ const dependencyInventorySql = `
   )
   select coalesce(jsonb_agg(to_jsonb(deps) order by direction, application, managed), '[]'::jsonb) from deps`;
 
-export const securityInventorySql = `
+const m17PrivateInventorySql = readFileSync(new URL("./m17-private-inventory.sql", import.meta.url), "utf8");
+
+export const securityInventorySql = (versions) => `
   with rels as (
     select * from pg_class where relnamespace = 'public'::regnamespace and relkind in ('r','v','p','m','S','f')
   ), funcs as (
@@ -152,12 +160,14 @@ export const securityInventorySql = `
       and not exists (select from pg_attribute where attrelid = v.oid and attacl is not null)
       and not exists (select from api_roles cross join unnest(array['SELECT','INSERT','UPDATE','DELETE','TRUNCATE','REFERENCES','TRIGGER','MAINTAIN']) p
         where name <> 'PUBLIC' and has_table_privilege(name,v.oid,p) <> (name = 'authenticated' and p = 'SELECT'))
-    )) from rels v where v.relname = 'onboarding_window'), '{}'::jsonb)`;
+    )) from rels v where v.relname = 'onboarding_window'), '{}'::jsonb)${backupSchemaVersion(versions) === "M17" ? `
+  || (select jsonb_build_object('aiRuntime',to_jsonb(i)) from (${m17PrivateInventorySql}) i)` : ""}`;
 
-export const countsSql = `select jsonb_build_object(${dataTables.map((table) => `'${table}', (select count(*)::text from ${table})`).join(", ")})`;
+export const archiveCountsSql = (versions) => `select jsonb_build_object(${archiveDataTables(versions).map((table) => `'${table}', (select count(*)::text from ${table})`).join(", ")})`;
+export const countsSql = archiveCountsSql(migrationVersions);
 export const migrationsSql = `select jsonb_agg(version order by version) from ${migrationTable}`;
 
-const snapshotInventorySql = `
+const snapshotInventorySql = (versions) => `
   select jsonb_build_object(
     'serverVersion', current_setting('server_version'), 'serverVersionNumber', current_setting('server_version_num')::integer,
     'role', current_user, 'database', current_database(), 'isReadOnly', current_setting('transaction_read_only') = 'on',
@@ -172,11 +182,19 @@ const snapshotInventorySql = `
           has_any_column_privilege(c.oid, 'INSERT, UPDATE, REFERENCES, SELECT WITH GRANT OPTION')))
         and not has_function_privilege(to_regprocedure('public.reserve_off_request(text)'), 'EXECUTE')
       from pg_namespace n where n.nspname = 'off_runtime'),
+    'hasAiSchema', to_regnamespace('ai_runtime') is not null,
+    'aiBackupReadOnly', (
+      select has_schema_privilege(n.oid, 'USAGE') and not has_schema_privilege(n.oid, 'CREATE, USAGE WITH GRANT OPTION')
+        and not exists (select from pg_class c where c.relnamespace = n.oid and c.relkind in ('r','v') and (
+          (c.relkind = 'r' and not has_table_privilege(c.oid, 'SELECT')) or
+          has_table_privilege(c.oid, 'INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER, MAINTAIN, SELECT WITH GRANT OPTION') or
+          has_any_column_privilege(c.oid, 'INSERT, UPDATE, REFERENCES, SELECT WITH GRANT OPTION')))
+      from pg_namespace n where n.nspname = 'ai_runtime'),
     'scope', (select jsonb_agg(nspname || '.' || relname order by nspname,relname) from pg_class
       join pg_namespace on relnamespace = pg_namespace.oid where nspname in ('public','supabase_migrations')
       and relkind in ('r','p','v','m','S','f')),
-    'counts', (${countsSql}), 'migrationVersions', (${migrationsSql}),
-    'security', (${securityInventorySql}), 'managedObjects', (${managedInventorySql}),
+    'counts', (${archiveCountsSql(versions)}), 'migrationVersions', (${migrationsSql}),
+    'security', (${securityInventorySql(versions)}), 'managedObjects', (${managedInventorySql}),
     'managedDefaultAcl', (${managedDefaultAclSql}), 'dependencies', (${dependencyInventorySql}),
     'authInstances', (select count(id)::text from auth.instances),
     'roleInventory', (select jsonb_agg(jsonb_build_object('name',rolname,'login',rolcanlogin,'bypassRls',rolbypassrls,
@@ -246,6 +264,13 @@ export function validateSchema(versions, relations, security) {
   assertCapture(JSON.stringify([...relations].sort()) === JSON.stringify(scope.sort()), "Unexpected application or history relations.");
   assertCapture(JSON.stringify(security.functions.map(({ name }) => name)) === JSON.stringify(archiveFunctions(versions)),
     "Unexpected application routines.");
+  if (version === "M17") {
+    const privateChecks = security.aiRuntime?.detail;
+    assertCapture(security.aiRuntime?.passed === true && ["runtimeRole","objects","grants","policies","view","dependencies","transition"]
+      .every(key => privateChecks?.[key] === true), "Unexpected M17 private security inventory.");
+  } else {
+    assertCapture(!Object.hasOwn(security, "aiRuntime"), "Private AI inventory predates M17.");
+  }
   const status = security.columns?.filter(([, column]) => column === "onboarding_status") ?? [];
   if (!hasOnboarding(version)) {
     assertCapture(!status.length && !Object.hasOwn(security, "onboardingView"), "Onboarding objects predate M15.");
@@ -280,7 +305,8 @@ export function verifyArchiveStructure(tools, directory, versions = migrationVer
   const entries = tocEntries(archiveToc(tools, data));
   const actual = entries.filter((entry) => entry.startsWith("TABLE DATA "))
     .map((entry) => entry.split(" ").slice(2, 4).join(".")).sort();
-  assertCapture(entries.length === dataTables.length && JSON.stringify(actual) === JSON.stringify([...dataTables].sort()),
+  const tables = archiveDataTables(versions);
+  assertCapture(entries.length === tables.length && JSON.stringify(actual) === JSON.stringify([...tables].sort()),
     "Data archive TOC does not match the exact table scope.");
   const definitions = tocEntries(archiveToc(tools, schema));
   for (const table of [...appTables.map((name) => `public ${name}`), "supabase_migrations schema_migrations"]) {
@@ -297,6 +323,11 @@ export function verifyArchiveStructure(tools, directory, versions = migrationVer
   const version = backupSchemaVersion(versions);
   assertCapture(version, "Unsupported archive history.");
   const signatures = [];
+  if (version === "M17") {
+    assertCapture(definitions.includes("SCHEMA - ai_runtime postgres"), "Missing private AI schema.");
+    assertCapture(definitions.includes("FUNCTION public transition_ai_attempt(text, text, uuid, uuid, jsonb) nutrition_ai_runtime"),
+      "Unexpected M17 transition signature or owner.");
+  }
   if (hasOffRuntime(versions)) {
     assertCapture(definitions.includes("SCHEMA - off_runtime postgres"), "Missing private runtime schema.");
     signatures.push("reserve_off_request(text)");
@@ -311,7 +342,9 @@ export function verifyArchiveStructure(tools, directory, versions = migrationVer
     "VIEW public daily_nutrition_totals", ...archiveFunctions(versions).map((name) => "FUNCTION public " + name)];
   if (hasOnboarding(version)) expected.push("VIEW public onboarding_window");
   if (hasOffRuntime(versions)) expected.push("TABLE off_runtime request_budget");
-  if (version === "OFF account budget") expected.push("TABLE off_runtime account_request_budget");
+  if (version === "OFF account budget" || version === "M17") expected.push("TABLE off_runtime account_request_budget");
+  if (version === "M17") expected.push("TABLE ai_runtime control", "TABLE ai_runtime eligibility",
+    "TABLE ai_runtime attempt", "VIEW ai_runtime verified_accounts");
   assertCapture(JSON.stringify(objects) === JSON.stringify(expected.sort()), "Unexpected archive definitions.");
   if (hasOffRuntime(versions)) {
     assertCapture(definitions.some((entry) => entry.startsWith("TABLE off_runtime request_budget ")),
@@ -339,7 +372,16 @@ export async function capturePostgresBackup({ tools, directory, sourceCommit, re
   const capturedAt = new Date().toISOString();
   const inventory = await withSnapshot(tools, async (snapshot, query) => {
     if (afterSnapshot) await afterSnapshot();
-    const result = JSON.parse(await query(snapshotInventorySql));
+    const versions = JSON.parse(await query(migrationsSql));
+    const version = backupSchemaVersion(versions);
+    assertCapture(version, "Unexpected migration history.");
+    const result = JSON.parse(await query(snapshotInventorySql(versions)));
+    assertCapture(JSON.stringify(result.migrationVersions) === JSON.stringify(versions) &&
+      result.counts[migrationTable] === String(versions.length), "Inconsistent snapshot migration history.");
+    assertCapture(result.hasAiSchema === (version === "M17"), "Unexpected private AI schema.");
+    if (version === "M17") assertCapture(result.aiBackupReadOnly === true, "Unexpected M17 backup privileges.");
+    delete result.hasAiSchema;
+    delete result.aiBackupReadOnly;
     assertCapture(result.serverVersionNumber >= 170000 && result.serverVersionNumber < 180000 && result.isReadOnly &&
       result.role === "nutrition_backup" && result.database === "postgres", "Unexpected server version, database, or snapshot role.");
     validateSchema(result.migrationVersions, result.scope, result.security);
@@ -354,7 +396,7 @@ export async function capturePostgresBackup({ tools, directory, sourceCommit, re
     const args = ["--format=custom", "--no-password", "--lock-wait-timeout=5s", `--snapshot=${snapshot}`];
     tools.run("pg_dump", [...args, "--schema-only", "--strict-names", ...archiveSchemaScopes(result.migrationVersions).map((scopeName) => `--schema=${scopeName}`)],
       { outputFile: join(directory, "schema.dump") });
-    tools.run("pg_dump", [...args, "--data-only", "--strict-names", ...dataTables.map((name) => `--table=${name}`)],
+    tools.run("pg_dump", [...args, "--data-only", "--strict-names", ...archiveDataTables(result.migrationVersions).map((name) => `--table=${name}`)],
       { outputFile: join(directory, "data.dump") });
     return result;
   });
@@ -365,7 +407,7 @@ export async function capturePostgresBackup({ tools, directory, sourceCommit, re
   for (const name of ["schema.dump", "data.dump", "restore_defaults.sql"]) files[name] = await fileFingerprint(join(directory, name));
   const { scope: relations, ...facts } = inventory;
   const manifest = { formatVersion: 1, capturedAt, sourceCommit, toolVersions,
-    scope: { dataTables, schemaSchemas: archiveSchemaScopes(inventory.migrationVersions), relations }, ...facts, files };
+    scope: { dataTables: archiveDataTables(inventory.migrationVersions), schemaSchemas: archiveSchemaScopes(inventory.migrationVersions), relations }, ...facts, files };
   await writeFile(join(directory, "manifest.json"), JSON.stringify(manifest, null, 2) + "\n", { flag: "wx", mode: 0o600 });
   return manifest;
 }
