@@ -4,6 +4,7 @@
 *.backup
 *.sql
 !/scripts/restore-defaults.sql
+!/scripts/m17-private-inventory.sql
 *.tar.gz
 *.age
 *.verified.json
