@@ -90,6 +90,10 @@ Use the M17-compatible application restore tool for offline replay. It creates a
 3. Apply the exact reviewed M17 migration only after separate authorization. Keep AI disabled. Verify the hosted private inventory and backup role, then run a fresh protected backup and independently verify the receipt, archive scope and offline recovery before clearing the backup readiness gate.
 4. Before M17, a runner rollback can use the prior revision. After M17, retain a compatible runner or pause capture if it fails and preserve the last verified recovery points while addressing the failure. Keep the migrated schema and AI disabled during runner remediation. Any database rollback or recovery requires a separate decision and authorization.
 
+### M18 recipe profiles recovery
+
+Migration 20261227231841 extends the exact M17 history. Capture keeps the same format, tables and private AI scope and requires the two M18 recipe trigger routines. Release this runner before applying the migration. Use the M18 application restore tool to verify both recipe types and historical profile snapshots after replay. Keep the compatible runner for all M18 databases.
+
 ## Failure handling and retention
 
 The workflow fails if capture, encryption, upload, download, digest comparison, or receipt verification fails. It emits fixed status text and does not publish GitHub artifacts. After an interrupted upload or receipt failure, an unverified object may remain. Keep prior backups. Inspect the specific new object privately and rerun when the cause is understood. Treat any receipt from a failed run as unverified until independently checked.

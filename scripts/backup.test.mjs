@@ -9,7 +9,7 @@ import { rootCertificates } from "node:tls";
 import { test } from "node:test";
 import { backupMessage, postgresImage, runBackup } from "./backup.mjs";
 import { chooseWeeklyBackups } from "./drive-transfer.mjs";
-import { appFunctions, appTables, dataTables, migrationVersions, m10MigrationVersions, m11MigrationVersions, m11OptionalMacroMigrationVersions, m15MigrationVersions, b2MigrationVersions, offAccountBudgetMigrationVersions, m17MigrationVersions, backupSchemaVersion, countsSql, archiveDataTables, archiveFunctions } from "./postgres-backup-capture.mjs";
+import { appFunctions, appTables, dataTables, migrationVersions, m10MigrationVersions, m11MigrationVersions, m11OptionalMacroMigrationVersions, m15MigrationVersions, b2MigrationVersions, offAccountBudgetMigrationVersions, m17MigrationVersions, m18MigrationVersions, backupSchemaVersion, countsSql, archiveDataTables, archiveFunctions } from "./postgres-backup-capture.mjs";
 
 const settings = "[nutrition-backup]\ntype = drive\nscope = drive.file\nclient_id = sample.apps.googleusercontent.com\n" +
   "client_secret = mock-oauth-secret\ntoken = " + JSON.stringify({
@@ -524,3 +524,11 @@ for (const mode of ["m17-missing-schema", "m17-wrong-owner", "m17-no-eligibility
     assert.ok(f.calls.every(({ program }) => program === "docker"));
   });
 }
+
+test("M18 admits only the finalized migration and adds both recipe trigger routines", () => {
+  assert.equal(backupSchemaVersion(m18MigrationVersions), "M18");
+  assert.equal(backupSchemaVersion([...m18MigrationVersions, "20261227231842"]), null);
+  assert.deepEqual(archiveDataTables(m18MigrationVersions), archiveDataTables(m17MigrationVersions));
+  assert.deepEqual(archiveFunctions(m18MigrationVersions), [...archiveFunctions(m17MigrationVersions),
+    "guard_recipe_ingredients", "require_recipe_ingredients"].sort());
+});

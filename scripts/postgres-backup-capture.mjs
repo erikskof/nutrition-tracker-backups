@@ -16,7 +16,9 @@ export const m15MigrationVersions = [...m11OptionalMacroMigrationVersions, "2026
 export const b2MigrationVersions = [...m15MigrationVersions, "20261219120000", "20261219121000"];
 export const offAccountBudgetMigrationVersions = [...b2MigrationVersions, "20261219122000"];
 export const m17MigrationVersions = [...offAccountBudgetMigrationVersions, "20261221123000"];
-export const archiveDataTables = (versions) => backupSchemaVersion(versions) === "M17"
+export const m18MigrationVersions = [...m17MigrationVersions, "20261227231841"];
+const hasAiRuntime = (version) => version === "M17" || version === "M18";
+export const archiveDataTables = (versions) => hasAiRuntime(backupSchemaVersion(versions))
   ? [...dataTables, "ai_runtime.eligibility"] : dataTables;
 
 export function backupSchemaVersion(versions) {
@@ -28,24 +30,26 @@ export function backupSchemaVersion(versions) {
   if (history === JSON.stringify(b2MigrationVersions)) return "B2";
   if (history === JSON.stringify(offAccountBudgetMigrationVersions)) return "OFF account budget";
   if (history === JSON.stringify(m17MigrationVersions)) return "M17";
+  if (history === JSON.stringify(m18MigrationVersions)) return "M18";
   return null;
 }
 export const appFunctions = ["log_entries_require_source", "save_food", "save_recipe", "set_updated_at"];
 const schemaScopes = ["public", "supabase_migrations"];
-const hasSnapshots = (version) => ["B2", "OFF account budget", "M17"].includes(version);
+const hasSnapshots = (version) => ["B2", "OFF account budget"].includes(version) || hasAiRuntime(version);
 const hasOnboarding = (version) => version === "M15" || hasSnapshots(version);
 const hasOffRuntime = (versions) => {
   const version = backupSchemaVersion(versions);
   return version === "M11" || hasOnboarding(version);
 };
 export const archiveSchemaScopes = (versions) =>
-  backupSchemaVersion(versions) === "M17" ? [...schemaScopes, "off_runtime", "ai_runtime"]
+  hasAiRuntime(backupSchemaVersion(versions)) ? [...schemaScopes, "off_runtime", "ai_runtime"]
     : hasOffRuntime(versions) ? [...schemaScopes, "off_runtime"] : schemaScopes;
 export function archiveFunctions(versions) {
   const names = [...appFunctions];
   if (hasOffRuntime(versions)) names.push("reserve_off_request");
   if (hasSnapshots(backupSchemaVersion(versions))) names.push("export_account", "read_recipe_snapshot");
-  if (backupSchemaVersion(versions) === "M17") names.push("transition_ai_attempt");
+  if (hasAiRuntime(backupSchemaVersion(versions))) names.push("transition_ai_attempt");
+  if (backupSchemaVersion(versions) === "M18") names.push("guard_recipe_ingredients", "require_recipe_ingredients");
   return names.sort();
 }
 const snapshotPattern = /^[0-9A-F]{8}-[0-9A-F]{8}-[0-9]+$/i;
@@ -160,7 +164,7 @@ export const securityInventorySql = (versions) => `
       and not exists (select from pg_attribute where attrelid = v.oid and attacl is not null)
       and not exists (select from api_roles cross join unnest(array['SELECT','INSERT','UPDATE','DELETE','TRUNCATE','REFERENCES','TRIGGER','MAINTAIN']) p
         where name <> 'PUBLIC' and has_table_privilege(name,v.oid,p) <> (name = 'authenticated' and p = 'SELECT'))
-    )) from rels v where v.relname = 'onboarding_window'), '{}'::jsonb)${backupSchemaVersion(versions) === "M17" ? `
+    )) from rels v where v.relname = 'onboarding_window'), '{}'::jsonb)${hasAiRuntime(backupSchemaVersion(versions)) ? `
   || (select jsonb_build_object('aiRuntime',to_jsonb(i)) from (${m17PrivateInventorySql}) i)` : ""}`;
 
 export const archiveCountsSql = (versions) => `select jsonb_build_object(${archiveDataTables(versions).map((table) => `'${table}', (select count(*)::text from ${table})`).join(", ")})`;
@@ -264,7 +268,7 @@ export function validateSchema(versions, relations, security) {
   assertCapture(JSON.stringify([...relations].sort()) === JSON.stringify(scope.sort()), "Unexpected application or history relations.");
   assertCapture(JSON.stringify(security.functions.map(({ name }) => name)) === JSON.stringify(archiveFunctions(versions)),
     "Unexpected application routines.");
-  if (version === "M17") {
+  if (hasAiRuntime(version)) {
     const privateChecks = security.aiRuntime?.detail;
     assertCapture(security.aiRuntime?.passed === true && ["runtimeRole","objects","grants","policies","view","dependencies","transition"]
       .every(key => privateChecks?.[key] === true), "Unexpected M17 private security inventory.");
@@ -323,7 +327,7 @@ export function verifyArchiveStructure(tools, directory, versions = migrationVer
   const version = backupSchemaVersion(versions);
   assertCapture(version, "Unsupported archive history.");
   const signatures = [];
-  if (version === "M17") {
+  if (hasAiRuntime(version)) {
     assertCapture(definitions.includes("SCHEMA - ai_runtime postgres"), "Missing private AI schema.");
     assertCapture(definitions.includes("FUNCTION public transition_ai_attempt(text, text, uuid, uuid, jsonb) nutrition_ai_runtime"),
       "Unexpected M17 transition signature or owner.");
@@ -342,8 +346,8 @@ export function verifyArchiveStructure(tools, directory, versions = migrationVer
     "VIEW public daily_nutrition_totals", ...archiveFunctions(versions).map((name) => "FUNCTION public " + name)];
   if (hasOnboarding(version)) expected.push("VIEW public onboarding_window");
   if (hasOffRuntime(versions)) expected.push("TABLE off_runtime request_budget");
-  if (version === "OFF account budget" || version === "M17") expected.push("TABLE off_runtime account_request_budget");
-  if (version === "M17") expected.push("TABLE ai_runtime control", "TABLE ai_runtime eligibility",
+  if (version === "OFF account budget" || hasAiRuntime(version)) expected.push("TABLE off_runtime account_request_budget");
+  if (hasAiRuntime(version)) expected.push("TABLE ai_runtime control", "TABLE ai_runtime eligibility",
     "TABLE ai_runtime attempt", "VIEW ai_runtime verified_accounts");
   assertCapture(JSON.stringify(objects) === JSON.stringify(expected.sort()), "Unexpected archive definitions.");
   if (hasOffRuntime(versions)) {
@@ -378,8 +382,8 @@ export async function capturePostgresBackup({ tools, directory, sourceCommit, re
     const result = JSON.parse(await query(snapshotInventorySql(versions)));
     assertCapture(JSON.stringify(result.migrationVersions) === JSON.stringify(versions) &&
       result.counts[migrationTable] === String(versions.length), "Inconsistent snapshot migration history.");
-    assertCapture(result.hasAiSchema === (version === "M17"), "Unexpected private AI schema.");
-    if (version === "M17") assertCapture(result.aiBackupReadOnly === true, "Unexpected M17 backup privileges.");
+    assertCapture(result.hasAiSchema === hasAiRuntime(version), "Unexpected private AI schema.");
+    if (hasAiRuntime(version)) assertCapture(result.aiBackupReadOnly === true, "Unexpected M17 backup privileges.");
     delete result.hasAiSchema;
     delete result.aiBackupReadOnly;
     assertCapture(result.serverVersionNumber >= 170000 && result.serverVersionNumber < 180000 && result.isReadOnly &&
